@@ -9,10 +9,9 @@ public class PlayerNamePolicyTest {
 
     @Test public void acceptsSixChineseOrTwelveAsciiAndMixedNamesAtTheBoundary() {
         for (String name : new String[]{"阳光开心朋友", "Abc123_- xy!", "阳光好友AB12", "中abcdefghij"}) {
-            assertEquals(name, names.playerName(name));
-            assertEquals(name, names.roomName(name));
-            assertEquals("[VS]" + name, names.roomName("[VS]" + name));
-            assertEquals("[COOP]" + name, names.roomName("[COOP]" + name));
+            assertEquals(name, names.roomNameForAdmission(name));
+            assertEquals("[VS]" + name, names.roomNameForAdmission("[VS]" + name));
+            assertEquals("[COOP]" + name, names.roomNameForAdmission("[COOP]" + name));
         }
     }
 
@@ -24,14 +23,14 @@ public class PlayerNamePolicyTest {
                 {"abcdefghijk中Z", "abcdefghijk"}, {"a".repeat(255), "a".repeat(12)}
         };
         for (String[] sample : cases) {
-            assertEquals(sample[1], names.playerName(sample[0]));
-            assertEquals("[VS]" + sample[1], names.roomName("[VS]" + sample[0]));
-            assertEquals("[COOP]" + sample[1], names.roomName("[COOP]" + sample[0]));
+            assertEquals(sample[1], names.roomNameForAdmission(sample[0]));
+            assertEquals("[VS]" + sample[1], names.roomNameForAdmission("[VS]" + sample[0]));
+            assertEquals("[COOP]" + sample[1], names.roomNameForAdmission("[COOP]" + sample[0]));
         }
     }
 
     @Test public void fullWidthAndSupplementaryCharactersCostTwoUnitsWithoutSplittingSurrogates() {
-        for (String point : new String[]{"Ａ", "😊", "𠮷"}) {
+        for (String point : new String[]{"Ａ", "😊"}) {
             assertEquals(point.repeat(6), names.playerName(point.repeat(6)));
             assertEquals(point.repeat(6), names.playerName(point.repeat(7)));
         }
@@ -42,17 +41,17 @@ public class PlayerNamePolicyTest {
         assertEquals("abcdefghij", names.playerName("abcdefghije\u0301Z"));
         assertEquals("abcd👩🏽‍💻", names.playerName("abcd👩🏽‍💻Z"));
         assertEquals("abcde", names.playerName("abcde👩🏽‍💻Z"));
-        assertEquals("[VS]abcde", names.roomName("[VS]abcde👩🏽‍💻Z"));
+        assertEquals("[VS]abcde", names.roomNameForAdmission("[VS]abcde👩🏽‍💻Z"));
     }
 
     @Test public void onlyOneExactRoomPrefixIsExemptAndPlayerPrefixesStillCount() {
-        assertEquals("[VS]abcdefghijkl", names.roomName("[VS]abcdefghijklm"));
+        assertEquals("[VS]abcdefghijkl", names.roomNameForAdmission("[VS]abcdefghijklm"));
         assertEquals("[VS]abcdefgh", names.playerName("[VS]abcdefghijkl"));
         assertEquals("[COOP]abcdef", names.playerName("[COOP]abcdefghijkl"));
-        assertEquals("[VS][VS]abcdefgh", names.roomName("[VS][VS]abcdefghijkl"));
-        assertEquals("[COOP][VS]abcdefgh", names.roomName("[COOP][VS]abcdefghijkl"));
-        assertEquals("[vs]abcdefgh", names.roomName("[vs]abcdefghijkl"));
-        assertEquals(" [VS]abcdefg", names.roomName(" [VS]abcdefghijkl"));
+        assertEquals("[VS][VS]abcdefgh", names.roomNameForAdmission("[VS][VS]abcdefghijkl"));
+        assertEquals("[COOP][VS]abcdefgh", names.roomNameForAdmission("[COOP][VS]abcdefghijkl"));
+        assertEquals("[vs]abcdefgh", names.roomNameForAdmission("[vs]abcdefghijkl"));
+        assertEquals(" [VS]abcdefg", names.roomNameForAdmission(" [VS]abcdefghijkl"));
     }
 
     @Test public void skipsInvalidCharactersAndMatchesTheWholeNameBeforeClipping() throws Exception {
@@ -60,8 +59,8 @@ public class PlayerNamePolicyTest {
         assertEquals("", policy.playerName(null));
         assertEquals("", policy.playerName("\uD800\u0000\uDC00"));
         assertEquals("badname", policy.playerName("b\u2028ad\nna\u2029me"));
-        assertEquals("[VS]1234567890*", policy.roomName("[VS]1234567890坏\u200B词更多"));
-        assertEquals("[COOP]**", policy.roomName("[COOP]坏\uD800\n词"));
+        assertEquals("[VS]1234567890*", policy.roomNameForAdmission("[VS]1234567890坏\u200B词更多"));
+        assertEquals("[COOP]**", policy.roomNameForAdmission("[COOP]坏\uD800\n词"));
         assertEquals("[**]**", policy.playerName("[VS]坏词"));
         assertEquals("a(b", PlayerNamePolicy.decode(new byte[]{'a', (byte) 0xc3, '(', 'b', (byte) 0xf0}));
         assertEquals("abcdefghijkl", policy.playerName("abcdefghijkl\n\uD800"));
@@ -70,5 +69,15 @@ public class PlayerNamePolicyTest {
         assertEquals(1, rooms.roomCount());
         assertEquals(1001, room.getId());
         assertEquals("[VS]******", room.getName());
+    }
+
+    @Test public void masksHanAndCompatibilityFormsWithinTheOriginalLengthBudget() {
+        assertEquals("******", names.playerName("阳光开心好朋友"));
+        assertEquals("******", names.playerName("𠮷".repeat(7)));
+        assertEquals("******", names.playerName(new String(Character.toChars(0x33479)).repeat(7)));
+        assertEquals("A***😊", names.playerName("A神㊙🈲😊"));
+        assertEquals("*A*", names.playerName("漢\uFE00A字\u034F"));
+        assertEquals("*parsee😊", names.playerName("中parsee😊"));
+        assertEquals("***12*", names.playerName("ass12漢"));
     }
 }

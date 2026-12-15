@@ -139,9 +139,9 @@ public class SensitiveWordFilterTest {
         assertEquals("****", mask(filter, "a\u200Drse"));
         assertEquals("你好**呀", mask(filter, "你好坏词呀"));
         PlayerNamePolicy policy = new PlayerNamePolicy(filter);
-        assertEquals("[VS]parsee", policy.roomName("[VS]parsee"));
+        assertEquals("[VS]parsee", policy.roomNameForAdmission("[VS]parsee"));
         assertEquals("parsee", policy.playerName("parsee"));
-        assertEquals("[VS]****", policy.roomName("[VS]ARSE"));
+        assertEquals("[VS]****", policy.roomNameForAdmission("[VS]ARSE"));
     }
 
     @Test public void invisibleCharactersCannotSplitBlockedWordsOrHideTheirVisiblePrefix() throws Exception {
@@ -164,7 +164,7 @@ public class SensitiveWordFilterTest {
         }
         assertEquals("**", filter.mask("b\u034F站找", 5));
         PlayerNamePolicy policy = new PlayerNamePolicy(filter);
-        assertEquals("[VS]***", policy.roomName("[VS]b\u034F站找"));
+        assertEquals("[VS]***", policy.roomNameForAdmission("[VS]b\u034F站找"));
         assertEquals("***", policy.playerName("b\uFE00站找"));
     }
 
@@ -184,7 +184,7 @@ public class SensitiveWordFilterTest {
             assertEquals(name, mask(filter, name));
         }
         PlayerNamePolicy policy = new PlayerNamePolicy(filter);
-        assertEquals("[VS]***", policy.roomName("[VS]ь\uFE00站找"));
+        assertEquals("[VS]***", policy.roomNameForAdmission("[VS]ь\uFE00站找"));
         assertEquals("**", filter.mask("ь站找", 4));
         assertEquals("рars", filter.mask("рarseе", 5));
     }

@@ -71,6 +71,19 @@ public class RoomAdmissionTest {
         assertNotNull(first.tryCreateRoom("repeat", host(first, "after-cleanup"), 3215).room());
     }
 
+    @Test public void differentHanNamesDoNotShareTheSameNameLimitAfterMasking() throws Exception {
+        for (int i = 0; i < 4; i++) {
+            Room room = first.tryCreateRoom("[VS]阳光", host(first, "han-ip-" + i), 3215).room();
+            assertNotNull(room);
+            assertEquals("[VS]**", room.getName());
+        }
+        assertEquals("NAME_BURST", second.tryCreateRoom("[COOP]阳光", host(second, "han-repeat"), 3215).rejection());
+        Room different = second.tryCreateRoom("[VS]月光", host(second, "han-other"), 3215).room();
+        assertNotNull(different);
+        assertEquals("[VS]**", different.getName());
+        assertFalse(AbuseGuard.spamRooms(System.currentTimeMillis()).contains(different));
+    }
+
     @Test public void rotatingIpsTriggerNameCooldownAndClearOnlyEmptyDuplicates() throws Exception {
         List<Room> rooms = new ArrayList<>();
         for (int i = 0; i < 4; i++) {

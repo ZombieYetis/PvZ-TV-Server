@@ -91,9 +91,9 @@ final class AbuseGuard {
         return createRateRejection(ip, nowMillis);
     }
 
-    static synchronized void registerRoom(Room room) {
+    static synchronized void registerRoom(Room room, String admissionName) {
         if (room.getHost() == null || ROOM_GROUP_BY_ROOM.containsKey(room)) return;
-        String name = roomNameKey(room.getName());
+        String name = roomNameKey(admissionName);
         RoomGroup group = ROOM_GROUPS.computeIfAbsent(name, RoomGroup::new);
         ROOM_GROUP_BY_ROOM.put(room, group);
         group.rooms.add(room);
@@ -223,7 +223,7 @@ final class AbuseGuard {
         System.out.println("[ABUSE_REJECT] time=" + Instant.ofEpochMilli(nowMillis)
                 + " ip=" + normalizeIp(ip) + " shard=" + shard + " reason=" + reason
                 + " createCooldownMs=" + retryMillis + " suppressedSinceLastLog=" + suppressedLogs
-                + (name == null ? "" : " name=[" + name + "] nameCooldownMs=" + nameRetryMillis));
+                + (name == null ? "" : " name=[" + PlayerNamePolicy.maskHan(name) + "] nameCooldownMs=" + nameRetryMillis));
         suppressedLogs = 0;
     }
 

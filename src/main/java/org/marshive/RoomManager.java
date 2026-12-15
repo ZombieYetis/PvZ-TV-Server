@@ -41,7 +41,8 @@ public class RoomManager {
 
     CreateResult tryCreateRoom(String name, ClientHandler host, int version) {
         synchronized (AbuseGuard.class) {
-            String cleaned = names.roomName(name);
+            // Use the word-filtered name for admission. Unrelated names can display the same stars.
+            String cleaned = names.roomNameForAdmission(name);
             String rejection = rooms.size() >= MAX_ROOMS_PER_SHARD ? "ROOMS_SHARD"
                     : AbuseGuard.createRejection(host.getRemoteIp(), cleaned, System.currentTimeMillis());
             if (rejection != null) return new CreateResult(null, rejection, cleaned);
@@ -50,14 +51,15 @@ public class RoomManager {
     }
 
     public Room createRoom(String name, ClientHandler host, int protocolVersion) {
-        return createCleanedRoom(names.roomName(name), host, protocolVersion);
+        return createCleanedRoom(names.roomNameForAdmission(name), host, protocolVersion);
     }
 
-    private Room createCleanedRoom(String name, ClientHandler host, int protocolVersion) {
+    private Room createCleanedRoom(String admissionName, ClientHandler host, int protocolVersion) {
+        String name = PlayerNamePolicy.maskHan(admissionName);
         int id = idGen.incrementAndGet();
         Room r = new Room(id, name, host, protocolVersion);
         rooms.put(id, r);
-        AbuseGuard.registerRoom(r);
+        AbuseGuard.registerRoom(r, admissionName);
         String createdAt = TS_FMT.format(Instant.ofEpochMilli(r.getCreatedAtMillis()));
         System.out.println("[shard=" + shardId + "] Room Created: " + id + " [" + name + "] createdAt=" + createdAt
                 + " ip=" + (host == null ? "unknown" : host.getRemoteIp()) + " version=" + protocolVersion);

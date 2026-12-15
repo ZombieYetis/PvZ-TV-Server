@@ -151,7 +151,7 @@ public class ServerIntegrationTest {
                 awaitReady(base, process);
                 try (Socket host = connect(base); Socket viewer = connect(base); Socket otherHost = connect(base)) {
                     String original = custom ? "[VS]Ｔ\nｅST坏词😊" : "[VS] Ｑ\nｑ好友😊";
-                    String expected = custom ? "[VS]******😊" : "[VS] **好友😊";
+                    String expected = custom ? "[VS]******😊" : "[VS] ****😊";
                     byte[] create = createRoomCommand(withInvalidByte(original));
                     // Exercise fragmented CREATE packets as well as the usual complete packet.
                     host.getOutputStream().write(create, 0, 5);
@@ -178,7 +178,7 @@ public class ServerIntegrationTest {
                     otherHost.getOutputStream().write(createRoomCommand(normal.getBytes(StandardCharsets.UTF_8)));
                     frame(otherHost, 0x81);
                     otherHost.getOutputStream().write(2);
-                    assertTrue(new String(frame(otherHost, 0x82), StandardCharsets.UTF_8).contains(normal));
+                    assertTrue(new String(frame(otherHost, 0x82), StandardCharsets.UTF_8).contains("[COOP] ****😊"));
                 }
                 String log = new String(Files.readAllBytes(directory.resolve("server.log")), StandardCharsets.UTF_8);
                 assertTrue(log, log.contains("[ROOM_NAME_FILTER] loaded"));
@@ -248,7 +248,7 @@ public class ServerIntegrationTest {
         try {
             awaitReady(base, process);
             try (Socket host = connect(base); Socket guest = connect(base); Socket spectator = connect(base)) {
-                String roomName = "[COOP]爱dev1ce老霸";
+                String roomName = "[COOP]*dev1ce**";
                 host.getOutputStream().write(createRoomCommand("[COOP]爱dev1ce老霸对战资源站43.226.58.2".getBytes(StandardCharsets.UTF_8)));
                 int roomId = ByteBuffer.wrap(frame(host, 0x81)).getInt();
                 assertEquals(1001, roomId);
@@ -273,7 +273,7 @@ public class ServerIntegrationTest {
                 byte[] notification = frame(host, 0x84);
                 assertEquals(guestName, new String(notification, 5, Byte.toUnsignedInt(notification[4]), StandardCharsets.UTF_8));
 
-                String spectatorName = "阳**友AB12";
+                String spectatorName = "****AB12";
                 spectator.getOutputStream().write(joinRoomCommand(0x0F, roomId, withInvalidByte("阳坏\u0000词友AB12多余")));
                 assertEquals(1, frame(spectator, 0x83)[0]);
                 byte[] list = frame(spectator, 0x8F);

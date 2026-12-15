@@ -34,8 +34,8 @@ public class RoomAdmissionScaleTest {
             Room room = new CountedRoom(i, i < 8 ? "shared" : "room" + i,
                     host("scale-" + i, null, 0));
             rooms.add(room);
-            AbuseGuard.registerRoom(room);
-            AbuseGuard.registerRoom(room); // Repeated registration must not consume another slot.
+            AbuseGuard.registerRoom(room, room.getName());
+            AbuseGuard.registerRoom(room, room.getName()); // Repeated registration must not consume another slot.
         }
         // Let the burst history expire, without dropping the live-room indexes.
         long now = System.currentTimeMillis() + 31000L;
@@ -116,7 +116,7 @@ public class RoomAdmissionScaleTest {
         for (int i = 0; i < 4; i++) {
             Room room = new CountedRoom(i, "lock-check", host("lock-" + i, null, 0));
             rooms.add(room);
-            AbuseGuard.registerRoom(room);
+            AbuseGuard.registerRoom(room, room.getName());
             // The real start-game path already holds the room monitor.
             synchronized (room) {
                 room.setGaming(true);
