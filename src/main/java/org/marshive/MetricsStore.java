@@ -293,13 +293,14 @@ final class MetricsStore {
             int schemaVersion = schemaVersion(st);
             if (schemaVersion < 1) {
                 remapStoredCardIds(st, "card_category='PLANT' AND card_id BETWEEN 200 AND 213", "card_id-152");
-                migrateCardIdentity(c);
             }
-            if (schemaVersion < 2) {
+            // Check the real table layout even if a version marker already exists.
+            boolean migratedLegacyTables = migrateCardIdentity(c);
+            if (schemaVersion < 2 || migratedLegacyTables) {
                 remapStoredCardIds(st, "card_category='SPECIAL' AND card_id IN (61,91)",
                         "CASE card_id WHEN 61 THEN 0 ELSE 1 END");
-                migrateDeckIds(c, schemaVersion < 1);
-                st.execute("PRAGMA user_version=2");
+                migrateDeckIds(c, schemaVersion < 1, migratedLegacyTables);
+                if (schemaVersion < 2) st.execute("PRAGMA user_version=2");
             }
             st.execute(
                     "CREATE INDEX IF NOT EXISTS idx_events_match_side_type_card " +
@@ -383,13 +384,13 @@ final class MetricsStore {
         }
     }
 
-    private static void migrateCardIdentity(Connection c) throws SQLException {
+    private static boolean migrateCardIdentity(Connection c) throws SQLException {
         try (Statement st = c.createStatement()) {
             List<String> detailTables = List.of("match_card_events", "match_card_usage");
             boolean oldStats = hasLegacyCardIds(st, "card_stats");
             boolean oldEvents = hasLegacyCardIds(st, "match_card_events");
             boolean oldUsage = hasLegacyCardIds(st, "match_card_usage");
-            if (!oldStats && !oldEvents && !oldUsage) return;
+            if (!oldStats && !oldEvents && !oldUsage) return false;
 
             st.execute("CREATE TEMP TABLE card_migration(old_id INTEGER PRIMARY KEY, category TEXT NOT NULL, card_id INTEGER NOT NULL, zombie_usage_category TEXT NOT NULL, zombie_usage_id INTEGER NOT NULL)");
             for (String table : List.of("card_stats", "match_card_events", "match_card_usage")) {
@@ -435,12 +436,13 @@ final class MetricsStore {
                 st.execute("DROP TABLE legacy_card_stats");
             }
             st.execute("DROP TABLE card_migration");
+            return true;
         }
     }
 
-    private static void migrateDeckIds(Connection c, boolean migrateLegacyPlants) throws SQLException {
+    private static void migrateDeckIds(Connection c, boolean migrateLegacyPlants, boolean migratedLegacyTables) throws SQLException {
         // Migrate both bare TV numbers and the previous category:ID keys.
-        String filter = migrateLegacyPlants ? "" : " WHERE instr('|'||deck_ids||'|','|SPECIAL:61|')>0"
+        String filter = migrateLegacyPlants || migratedLegacyTables ? "" : " WHERE instr('|'||deck_ids||'|','|SPECIAL:61|')>0"
                 + " OR instr('|'||deck_ids||'|','|SPECIAL:91|')>0";
         try (Statement read = c.createStatement();
              ResultSet rows = read.executeQuery("SELECT match_id, side, deck_ids FROM match_decks" + filter + " ORDER BY match_id, side");
@@ -450,7 +452,10 @@ final class MetricsStore {
                 String oldDeck = rows.getString(3);
                 if (oldDeck.isEmpty()) continue;
                 Set<Card> cards = new java.util.TreeSet<>();
-                for (String key : oldDeck.split("\\|")) {
+                // Older servers stored bare card IDs separated by commas.
+                for (String token : oldDeck.split("[,|]")) {
+                    String key = token.strip();
+                    if (key.isEmpty()) continue;
                     Card card;
                     if (key.indexOf(':') < 0) {
                         card = SeedTypeNames.legacyCard(Integer.parseInt(key));

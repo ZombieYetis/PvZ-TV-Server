@@ -242,11 +242,20 @@ public class ServerIntegrationTest {
     }
 
     @Test public void upgradesAnExistingDatabaseWithoutLosingMatchesAndCanRestart() throws Exception {
+        verifyLegacySchemaUpgrade(0);
+    }
+
+    @Test public void upgradesLegacyCardTablesEvenWithAnAlreadySetSchemaVersion() throws Exception {
+        verifyLegacySchemaUpgrade(2);
+    }
+
+    private void verifyLegacySchemaUpgrade(int schemaVersion) throws Exception {
         Path directory = Files.createTempDirectory(Path.of("target"), "server-version-upgrade-").toAbsolutePath();
         Files.createDirectories(directory.resolve("data"));
         String dbUrl = "jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db");
         try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl);
              java.sql.Statement st = conn.createStatement()) {
+            st.execute("PRAGMA user_version=" + schemaVersion);
             // The deployed table before version reporting was added.
             st.execute("CREATE TABLE match_results (id INTEGER PRIMARY KEY AUTOINCREMENT,"
                     + "settle_id TEXT NOT NULL UNIQUE,room_id INTEGER NOT NULL,winner TEXT NOT NULL,"
@@ -276,7 +285,8 @@ public class ServerIntegrationTest {
             st.execute("INSERT INTO match_card_usage(match_id,side,seed_type,use_count,created_at) VALUES "
                     + "(1,'PLANT',6,2,'old'),(1,'ZOMBIE',6,5,'old'),(1,'ZOMBIE',52,3,'old')");
             st.execute("INSERT INTO card_stats VALUES (6,1,0,1,'old'),(69,1,1,0,'old')");
-            st.execute("INSERT INTO match_decks VALUES (1,'ZOMBIE','61|62|64|67|69','old')");
+            st.execute("INSERT INTO match_decks VALUES (1,'ZOMBIE','61|62|64|67|69','old'),"
+                    + "(1,'PLANT','0,3,4,8,35','old')");
         }
         for (int restart = 0; restart < 2; restart++) {
             int base = availableBase();
@@ -295,6 +305,8 @@ public class ServerIntegrationTest {
                 String decks = httpGet(base + 4000, "/api/top-decks?side=ZOMBIE" + filters);
                 assertTrue(decks, decks.contains("\"card_keys\":\"ZOMBIE:0|ZOMBIE:1|ZOMBIE:2|ZOMBIE:6|SPECIAL:0\""));
                 assertFalse(decks, decks.contains("\"deck_ids\""));
+                String plantDecks = httpGet(base + 4000, "/api/top-decks?side=PLANT" + filters);
+                assertTrue(plantDecks, plantDecks.contains("\"card_keys\":\"PLANT:0|PLANT:3|PLANT:4|PLANT:8|PLANT:35\""));
                 assertTrue(decks, decks.contains("\"plays\":2,\"wins\":1"));
                 try (var conn = java.sql.DriverManager.getConnection(dbUrl); var st = conn.createStatement()) {
                     try (var rs = st.executeQuery("SELECT settle_id,netplay_version FROM match_results ORDER BY id")) {
