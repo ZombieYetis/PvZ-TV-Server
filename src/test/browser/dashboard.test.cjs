@@ -6,21 +6,25 @@ const { chromium } = require('playwright');
 
 const site = path.resolve(__dirname, '../../main/resources/site');
 const names = [
-  [0, '豌豆射手', 'Peashooter'], [1, '向日葵', 'Sunflower'],
-  [2, '樱桃炸弹', 'Cherry Bomb'], [3, '坚果', 'Wall-nut'],
-  [4, '土豆地雷', 'Potato Mine'], [5, '寒冰射手', 'Snow Pea'],
-  [62, '普通僵尸', 'Zombie'], [63, '旗帜僵尸', 'Flag Zombie'],
-  [64, '路障僵尸', 'Conehead Zombie'], [65, '撑杆僵尸', 'Pole Vaulting Zombie'],
-  [66, '铁桶僵尸', 'Buckethead Zombie'], [91, '召唤墓碑', 'Summoning Gravestone'],
-  [9, '阳光菇', 'Sun-shroom'], [61, '墓碑', 'Gravestone']
-].map(([seed_type, zh, en]) => ({ seed_type, zh, en }));
+  ['PLANT', 0, '豌豆射手', 'Peashooter', 'PLANT_0'], ['PLANT', 1, '向日葵', 'Sunflower', 'PLANT_1'],
+  ['PLANT', 2, '樱桃炸弹', 'Cherry Bomb', 'PLANT_2'], ['PLANT', 3, '坚果', 'Wall-nut', 'PLANT_3'],
+  ['PLANT', 4, '土豆地雷', 'Potato Mine', 'PLANT_4'], ['PLANT', 5, '寒冰射手', 'Snow Pea', 'PLANT_5'],
+  ['PLANT', 9, '阳光菇', 'Sun-shroom', 'PLANT_9'], ['PLANT', 48, '冰冻生菜', 'Iceberg Lettuce', 'PLANT_48'],
+  ['PLANT', 60, '巴豆', 'Chili Bean', 'PLANT_60'], ['PLANT', 61, '火龙草', 'Snapdragon'],
+  ['ZOMBIE', 0, '普通僵尸', 'Zombie', 'ZOMBIE_0'], ['ZOMBIE', 1, '旗帜僵尸', 'Flag Zombie', 'ZOMBIE_1'],
+  ['ZOMBIE', 2, '路障僵尸', 'Conehead Zombie', 'ZOMBIE_2'], ['ZOMBIE', 3, '撑杆僵尸', 'Pole Vaulting Zombie', 'ZOMBIE_3'],
+  ['ZOMBIE', 4, '铁桶僵尸', 'Buckethead Zombie', 'ZOMBIE_4'],
+  ['SPECIAL', 1, '召唤墓碑', 'Summoning Gravestone', 'MOUND_LEVEL_0'], ['SPECIAL', 0, '墓碑', 'Gravestone', 'GRAVESTONE']
+].map(([card_category, card_id, zh, en, image]) => ({
+  card_category, card_id, zh, en, image_url: image && '/assets/cards/SEED_PACKET_' + image + '.PNG'
+}));
 let browser;
 before(async () => {
   browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH || undefined });
 });
 after(async () => { await browser?.close(); });
 
-async function dashboard(t, { delayDecks = false, mixedProducers = false, emptyMap = 'FOG', initialMode = null } = {}) {
+async function dashboard(t, { delayDecks = false, mixedProducers = false, emptyMap = 'FOG', initialMode = null, extendedPlants = false } = {}) {
   const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
   const errors = [];
   const requestedMaps = [];
@@ -55,21 +59,27 @@ async function dashboard(t, { delayDecks = false, mixedProducers = false, emptyM
       if (delayDecks) await gate;
       const zombie = url.searchParams.get('side') === 'ZOMBIE';
       const night = ['NIGHT', 'FOG'].includes(url.searchParams.get('mode'));
-      const ids = zombie ? [61, 62, 63, 64, 65, 91] : mixedProducers ? [0, 1, 9, 2, 3, 5] : [0, night ? 9 : 1, 2, 3, 4, 5];
-      if (url.searchParams.get('extra_packet') === 'false') ids.pop();
+      const keys = zombie ? ['SPECIAL:0', 'ZOMBIE:0', 'ZOMBIE:1', 'ZOMBIE:2', 'ZOMBIE:3', 'SPECIAL:1']
+        : (extendedPlants ? [1, 48, 60, 61, 2, 5] : mixedProducers ? [0, 1, 9, 2, 3, 5] : [0, night ? 9 : 1, 2, 3, 4, 5])
+          .map(id => 'PLANT:' + id);
+      if (url.searchParams.get('extra_packet') === 'false') keys.pop();
       const plays = url.searchParams.get('netplay_version') === '3215' ? [9, 5] : [42, 72];
       payload = { total_plays: 120, items: url.searchParams.get('mode') === emptyMap ? [] : plays.map((count, index) => ({
-        deck_ids: (index ? ids.slice().reverse() : ids).join('|'),
+        card_keys: (index ? keys.slice().reverse() : keys).join('|'),
         core_zh: zombie ? '路障僵尸铁桶僵尸' : '寒冰射手坚果',
         core_en: zombie ? 'Conehead Zombie + Buckethead Zombie' : 'Snow Pea + Wall-nut',
         plays: count, wins: Math.round(count * .45), win_rate: Math.round(count * .45) / count
       })) };
-    } else if (url.pathname === '/api/card-stats') payload = { items: [{ seed_type: 5, picked: 6, banned: 11, won: 5, win_rate: 5 / 6, pick_rate: .05, ban_rate: 11 / 120 }] };
+    } else if (url.pathname === '/api/card-stats') {
+      const zombie = url.searchParams.get('side') === 'ZOMBIE';
+      const [category, ids] = extendedPlants ? (zombie ? ['SPECIAL', [0]] : ['PLANT', [0, 48, 60, 61]]) : ['PLANT', [5]];
+      payload = { items: ids.map(card_id => ({ card_category: category, card_id, picked: 6, banned: 11, won: 5, win_rate: 5 / 6, pick_rate: .05, ban_rate: 11 / 120 })) };
+    }
     else if (url.pathname === '/api/recent-matches') payload = { items: [] };
     if (payload) return route.fulfill({ json: payload });
     const file = { '/data/': 'data.html', '/site/data.js': 'data.js', '/site/data.css': 'data.css', '/site/common.css': 'common.css' }[url.pathname];
     if (file) return route.fulfill({ body: await fs.readFile(path.join(site, file)), contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' });
-    if (/^\/assets\/cards\/SEED_PACKET_\d+(?:_MOUND_LEVEL_0)?\.PNG$/.test(url.pathname)) {
+    if (/^\/assets\/cards\/SEED_PACKET_(?:(?:PLANT|ZOMBIE)_\d+|GRAVESTONE|MOUND_LEVEL_0)\.PNG$/.test(url.pathname)) {
       return route.fulfill({ body: await fs.readFile(path.join(site, '..', url.pathname.slice(1))), contentType: 'image/png' });
     }
     return route.fulfill({ status: 204 });
@@ -114,8 +124,24 @@ test('ranked decks show card art without the default producer', { timeout: 15000
   await page.click('#sideZombie');
   await page.waitForFunction(() => document.querySelector('.deck-card')?.alt === '普通僵尸');
   assert.equal(await page.locator('.deck-card[alt="墓碑"]').count(), 0);
-  assert.equal(await page.locator('.deck-row').first().locator('.deck-card').last().getAttribute('src'), '/assets/cards/SEED_PACKET_91_MOUND_LEVEL_0.PNG');
+  assert.equal(await page.locator('.deck-row').first().locator('.deck-card').last().getAttribute('src'), '/assets/cards/SEED_PACKET_MOUND_LEVEL_0.PNG');
   await page.waitForFunction(() => [...document.querySelectorAll('.deck-row:first-child .deck-card')].every(image => image.complete && image.naturalWidth > 0));
+});
+
+test('native card keys distinguish plants from special cards with the same ID', { timeout: 15000 }, async t => {
+  const { page } = await dashboard(t, { extendedPlants: true });
+  await waitForDecks(page, 114);
+  const deck = page.locator('.deck-row').first();
+  assert.deepEqual(await deck.locator('.deck-card-name').allTextContents(), ['火龙草']);
+  assert.equal(await deck.locator('img[alt="巴豆"]').getAttribute('src'), '/assets/cards/SEED_PACKET_PLANT_60.PNG');
+  await page.waitForFunction(() => document.querySelector('.deck-row img[alt="巴豆"]')?.naturalWidth > 0);
+  assert.equal(await deck.locator('img[alt="冰冻生菜"]').getAttribute('src'), '/assets/cards/SEED_PACKET_PLANT_48.PNG');
+  assert.deepEqual(await page.locator('#cards .seed-name').allTextContents(), ['豌豆射手', '冰冻生菜', '巴豆', '火龙草']);
+
+  await page.click('#sideZombie');
+  await page.waitForFunction(() => document.querySelector('#cards .seed-name')?.textContent === '墓碑');
+  assert.equal(await deck.locator('[alt="墓碑"]').count(), 0);
+  assert.equal(await page.locator('#cards .seed-thumb').getAttribute('src'), '/assets/cards/SEED_PACKET_GRAVESTONE.PNG');
 });
 
 test('filter changes, empty recovery, language and live updates redraw complete decks', { timeout: 30000 }, async t => {

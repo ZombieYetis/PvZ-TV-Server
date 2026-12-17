@@ -9,6 +9,7 @@ import java.sql.Statement;
 import java.sql.ResultSet;
 import java.util.List;
 import java.util.Set;
+import org.marshive.SeedTypeNames.Card;
 
 final class MetricsStore {
     private static final String DB_DIR = "data";
@@ -34,7 +35,7 @@ final class MetricsStore {
         }
     }
 
-    static RecordResult recordMatch(String settleId, int roomId, boolean plantWin, int mainCounter, Set<Integer> plantCards, Set<Integer> zombieCards, List<AnalyticsCollector.MatchEvent> events, AnalyticsCollector.SettlementMeta meta) {
+    static RecordResult recordMatch(String settleId, int roomId, boolean plantWin, int mainCounter, List<AnalyticsCollector.MatchEvent> events, AnalyticsCollector.SettlementMeta meta) {
         synchronized (MetricsStore.class) {
             if (!ensureInit()) return RecordResult.FAILED;
             try {
@@ -98,14 +99,15 @@ final class MetricsStore {
 
     private static void insertCardUsage(long matchId, List<AnalyticsCollector.CardUsage> usages) throws SQLException {
         if (usages == null || usages.isEmpty()) return;
-        String sql = "INSERT INTO match_card_usage(match_id, side, seed_type, seed_name, use_count, created_at) VALUES(?, ?, ?, ?, ?, " + UTC_NOW_SQL + ")";
+        String sql = "INSERT INTO match_card_usage(match_id, side, card_category, card_id, seed_name, use_count, created_at) VALUES(?, ?, ?, ?, ?, ?, " + UTC_NOW_SQL + ")";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             for (AnalyticsCollector.CardUsage u : usages) {
                 ps.setLong(1, matchId);
                 ps.setString(2, u.side());
-                ps.setInt(3, u.seedType());
-                ps.setString(4, SeedTypeNames.nameOf(u.seedType()));
-                ps.setInt(5, u.useCount());
+                ps.setString(3, u.card().category().name());
+                ps.setInt(4, u.card().id());
+                ps.setString(5, u.card().name());
+                ps.setInt(6, u.useCount());
                 ps.addBatch();
             }
             ps.executeBatch();
@@ -134,16 +136,17 @@ final class MetricsStore {
 
     private static void insertMatchEvents(long matchId, List<AnalyticsCollector.MatchEvent> events) throws SQLException {
         if (events == null || events.isEmpty()) return;
-        String sql = "INSERT INTO match_card_events(match_id, seq, side, event_type, seed_type, seed_name, created_at) " +
-                "VALUES(?, ?, ?, ?, ?, ?, " + UTC_NOW_SQL + ")";
+        String sql = "INSERT INTO match_card_events(match_id, seq, side, event_type, card_category, card_id, seed_name, created_at) " +
+                "VALUES(?, ?, ?, ?, ?, ?, ?, " + UTC_NOW_SQL + ")";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             for (AnalyticsCollector.MatchEvent e : events) {
                 ps.setLong(1, matchId);
                 ps.setInt(2, e.seq());
                 ps.setString(3, e.side());
                 ps.setString(4, e.eventType());
-                ps.setInt(5, e.seedType());
-                ps.setString(6, SeedTypeNames.nameOf(e.seedType()));
+                ps.setString(5, e.card().category().name());
+                ps.setInt(6, e.card().id());
+                ps.setString(7, e.card().name());
                 ps.addBatch();
             }
             ps.executeBatch();
@@ -152,42 +155,44 @@ final class MetricsStore {
 
     private static void upsertCardStatsFromEvents(List<AnalyticsCollector.MatchEvent> events, boolean plantWin) throws SQLException {
         if (events == null || events.isEmpty()) return;
-        Set<Integer> plantPicked = new java.util.LinkedHashSet<>();
-        Set<Integer> zombiePicked = new java.util.LinkedHashSet<>();
+        Set<Card> plantPicked = new java.util.LinkedHashSet<>();
+        Set<Card> zombiePicked = new java.util.LinkedHashSet<>();
         for (AnalyticsCollector.MatchEvent e : events) {
             if ("BAN".equals(e.eventType())) {
-                upsertBanOnly(e.seedType());
+                upsertBanOnly(e.card());
             } else if ("PICK".equals(e.eventType())) {
-                if ("ZOMBIE".equals(e.side()) && zombiePicked.size() < 8) zombiePicked.add(e.seedType());
-                if ("PLANT".equals(e.side()) && plantPicked.size() < 8) plantPicked.add(e.seedType());
+                if ("ZOMBIE".equals(e.side()) && zombiePicked.size() < 8) zombiePicked.add(e.card());
+                if ("PLANT".equals(e.side()) && plantPicked.size() < 8) plantPicked.add(e.card());
             }
         }
         upsertPickedSide(plantPicked, plantWin);
         upsertPickedSide(zombiePicked, !plantWin);
     }
 
-    private static void upsertBanOnly(int seedType) throws SQLException {
-        String sql = "INSERT INTO card_stats(seed_type, picked, banned, won, updated_at) " +
-                "VALUES(?,0,1,0," + UTC_NOW_SQL + ") " +
-                "ON CONFLICT(seed_type) DO UPDATE SET " +
+    private static void upsertBanOnly(Card card) throws SQLException {
+        String sql = "INSERT INTO card_stats(card_category, card_id, picked, banned, won, updated_at) " +
+                "VALUES(?,?,0,1,0," + UTC_NOW_SQL + ") " +
+                "ON CONFLICT(card_category, card_id) DO UPDATE SET " +
                 "banned = banned + 1, updated_at = " + UTC_NOW_SQL;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setInt(1, seedType);
+            ps.setString(1, card.category().name());
+            ps.setInt(2, card.id());
             ps.executeUpdate();
         }
     }
 
-    private static void upsertPickedSide(Set<Integer> seeds, boolean won) throws SQLException {
-        String sql = "INSERT INTO card_stats(seed_type, picked, banned, won, updated_at) " +
-                "VALUES(?,1,0,?," + UTC_NOW_SQL + ") " +
-                "ON CONFLICT(seed_type) DO UPDATE SET " +
+    private static void upsertPickedSide(Set<Card> seeds, boolean won) throws SQLException {
+        String sql = "INSERT INTO card_stats(card_category, card_id, picked, banned, won, updated_at) " +
+                "VALUES(?,?,1,0,?," + UTC_NOW_SQL + ") " +
+                "ON CONFLICT(card_category, card_id) DO UPDATE SET " +
                 "picked = picked + 1, won = won + ?, updated_at = " + UTC_NOW_SQL;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             int winDelta = won ? 1 : 0;
-            for (int seed : seeds) {
-                ps.setInt(1, seed);
-                ps.setInt(2, winDelta);
+            for (Card seed : seeds) {
+                ps.setString(1, seed.category().name());
+                ps.setInt(2, seed.id());
                 ps.setInt(3, winDelta);
+                ps.setInt(4, winDelta);
                 ps.addBatch();
             }
             ps.executeBatch();
@@ -208,10 +213,21 @@ final class MetricsStore {
                 st.execute("PRAGMA synchronous=NORMAL");
                 st.execute("PRAGMA busy_timeout=5000");
             }
-            createSchema(conn);
+            conn.setAutoCommit(false);
+            try {
+                createSchema(conn);
+                conn.commit();
+            } catch (SQLException | RuntimeException e) {
+                conn.rollback();
+                throw e;
+            } finally {
+                conn.setAutoCommit(true);
+            }
             initialized = true;
             return true;
-        } catch (SQLException e) {
+        } catch (SQLException | RuntimeException e) {
+            if (conn != null) try { conn.close(); } catch (SQLException ignored) {}
+            conn = null;
             System.out.println("[METRICS_DB] init failed: " + e.getMessage());
             return false;
         }
@@ -242,20 +258,15 @@ final class MetricsStore {
                     "finished_at TEXT NOT NULL" +
                     ")");
             ensureNetplayVersionColumn(c);
-            st.execute("CREATE TABLE IF NOT EXISTS card_stats (" +
-                    "seed_type INTEGER PRIMARY KEY," +
-                    "picked INTEGER NOT NULL DEFAULT 0," +
-                    "banned INTEGER NOT NULL DEFAULT 0," +
-                    "won INTEGER NOT NULL DEFAULT 0," +
-                    "updated_at TEXT NOT NULL" +
-                    ")");
+            createCardStats(st);
             st.execute("CREATE TABLE IF NOT EXISTS match_card_events (" +
                     "id INTEGER PRIMARY KEY AUTOINCREMENT," +
                     "match_id INTEGER NOT NULL," +
                     "seq INTEGER NOT NULL," +
                     "side TEXT NOT NULL," +
                     "event_type TEXT NOT NULL," +
-                    "seed_type INTEGER NOT NULL," +
+                    "card_category TEXT NOT NULL," +
+                    "card_id INTEGER NOT NULL," +
                     "seed_name TEXT NOT NULL DEFAULT 'UnknownSeed'," +
                     "created_at TEXT NOT NULL," +
                     "FOREIGN KEY(match_id) REFERENCES match_results(id)" +
@@ -264,7 +275,8 @@ final class MetricsStore {
                     "id INTEGER PRIMARY KEY AUTOINCREMENT," +
                     "match_id INTEGER NOT NULL," +
                     "side TEXT NOT NULL," +
-                    "seed_type INTEGER NOT NULL," +
+                    "card_category TEXT NOT NULL," +
+                    "card_id INTEGER NOT NULL," +
                     "seed_name TEXT NOT NULL DEFAULT 'UnknownSeed'," +
                     "use_count INTEGER NOT NULL," +
                     "created_at TEXT NOT NULL," +
@@ -278,14 +290,25 @@ final class MetricsStore {
                     "PRIMARY KEY(match_id, side)," +
                     "FOREIGN KEY(match_id) REFERENCES match_results(id)" +
                     ")");
+            int schemaVersion = schemaVersion(st);
+            if (schemaVersion < 1) {
+                remapStoredCardIds(st, "card_category='PLANT' AND card_id BETWEEN 200 AND 213", "card_id-152");
+                migrateCardIdentity(c);
+            }
+            if (schemaVersion < 2) {
+                remapStoredCardIds(st, "card_category='SPECIAL' AND card_id IN (61,91)",
+                        "CASE card_id WHEN 61 THEN 0 ELSE 1 END");
+                migrateDeckIds(c, schemaVersion < 1);
+                st.execute("PRAGMA user_version=2");
+            }
             st.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_events_match_side_type_seed " +
-                            "ON match_card_events(match_id, side, event_type, seed_type)"
+                    "CREATE INDEX IF NOT EXISTS idx_events_match_side_type_card " +
+                            "ON match_card_events(match_id, side, event_type, card_category, card_id)"
             );
 
             st.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_usage_match_side_seed " +
-                            "ON match_card_usage(match_id, side, seed_type)"
+                    "CREATE INDEX IF NOT EXISTS idx_usage_match_side_card " +
+                            "ON match_card_usage(match_id, side, card_category, card_id)"
             );
 
             st.execute(
@@ -321,83 +344,135 @@ final class MetricsStore {
         }
     }
 
-    private static void repairSideBySeedType(Connection c) throws SQLException {
-        int fixedEvents = 0;
-        int fixedUsage = 0;
-        String sideCase = "CASE WHEN seed_type >= " + SeedTypeNames.ZOMBIE_SEED_START
-                + " AND seed_type < " + SeedTypeNames.CUSTOM_PLANT_SEED_START
-                + " THEN 'ZOMBIE' ELSE 'PLANT' END";
-        try (PreparedStatement ps = c.prepareStatement(
-                "UPDATE match_card_events " +
-                        "SET side = " + sideCase + " " +
-                        "WHERE side <> " + sideCase)) {
-            fixedEvents = ps.executeUpdate();
-        }
-        try (PreparedStatement ps = c.prepareStatement(
-                "UPDATE match_card_usage " +
-                        "SET side = " + sideCase + " " +
-                        "WHERE side <> " + sideCase)) {
-            fixedUsage = ps.executeUpdate();
-        }
-        if (fixedEvents > 0 || fixedUsage > 0) {
-            System.out.println("[METRICS_DB] repaired side by seed_type: events=" + fixedEvents + ", usage=" + fixedUsage);
-        }
-        rebuildMatchDecks(c);
+    private static void createCardStats(Statement st) throws SQLException {
+        st.execute("CREATE TABLE IF NOT EXISTS card_stats (" +
+                "card_category TEXT NOT NULL, card_id INTEGER NOT NULL," +
+                "picked INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0," +
+                "won INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL," +
+                "PRIMARY KEY(card_category, card_id))");
     }
 
-    private static void rebuildMatchDecks(Connection c) throws SQLException {
-        c.createStatement().execute("DELETE FROM match_decks");
-        final String sql =
-                "SELECT r.id AS match_id, r.extra_packet, e.seq, e.id AS event_id, e.seed_type " +
-                        "FROM match_results r " +
-                        "LEFT JOIN match_card_events e ON e.match_id=r.id AND e.event_type='PICK' " +
-                        "ORDER BY r.id ASC, e.seq ASC, e.id ASC";
-        try (PreparedStatement ps = c.prepareStatement(sql);
-             ResultSet rs = ps.executeQuery()) {
-            long currentMatchId = -1L;
-            int slotCount = 5;
-            java.util.List<AnalyticsCollector.MatchEvent> events = new java.util.ArrayList<>();
-            while (rs.next()) {
-                long matchId = rs.getLong("match_id");
-                if (currentMatchId != -1L && currentMatchId != matchId) {
-                    insertRebuiltDecks(c, currentMatchId, events, slotCount);
-                    events.clear();
-                }
-                if (currentMatchId != matchId) {
-                    currentMatchId = matchId;
-                    slotCount = "true".equalsIgnoreCase(rs.getString("extra_packet")) ? 6 : 5;
-                }
-                int seedType = rs.getInt("seed_type");
-                if (rs.wasNull()) {
-                    continue;
-                }
-                String side = SeedTypeNames.isZombieSeed(seedType) ? "ZOMBIE" : "PLANT";
-                int seq = rs.getInt("seq");
-                events.add(new AnalyticsCollector.MatchEvent(seq, side, "PICK", seedType));
-            }
-            if (currentMatchId != -1L) {
-                insertRebuiltDecks(c, currentMatchId, events, slotCount);
-            }
+    private static boolean hasLegacyCardIds(Statement st, String table) throws SQLException {
+        try (ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rs.next()) if ("seed_type".equals(rs.getString("name"))) return true;
+            return false;
         }
     }
 
-    private static void insertRebuiltDecks(Connection c, long matchId, List<AnalyticsCollector.MatchEvent> events, int slotCount) throws SQLException {
-        DeckBuild deckBuild = buildDecksFromEvents(events, slotCount);
-        String sql = "INSERT INTO match_decks(match_id, side, deck_ids, created_at) VALUES(?, ?, ?, " + UTC_NOW_SQL + ")";
-        try (PreparedStatement ps = c.prepareStatement(sql)) {
-            if (deckBuild.plantDeck.size() == deckBuild.slotCount) {
-                ps.setLong(1, matchId);
-                ps.setString(2, "PLANT");
-                ps.setString(3, normalizeDeckIds(deckBuild.plantDeck));
-                ps.addBatch();
+    private static int schemaVersion(Statement st) throws SQLException {
+        try (ResultSet rs = st.executeQuery("PRAGMA user_version")) {
+            return rs.next() ? rs.getInt(1) : 0;
+        }
+    }
+
+    private static void remapStoredCardIds(Statement st, String filter, String newId) throws SQLException {
+        // Bare seed_type schemas are converted directly by migrateCardIdentity.
+        for (String table : List.of("match_card_events", "match_card_usage")) {
+            if (!hasLegacyCardIds(st, table)) {
+                st.executeUpdate("UPDATE " + table + " SET card_id=" + newId + " WHERE " + filter);
             }
-            if (deckBuild.zombieDeck.size() == deckBuild.slotCount) {
-                ps.setLong(1, matchId);
-                ps.setString(2, "ZOMBIE");
-                ps.setString(3, normalizeDeckIds(deckBuild.zombieDeck));
-                ps.addBatch();
+        }
+        if (!hasLegacyCardIds(st, "card_stats")) {
+            st.execute("CREATE TEMP TABLE migrated_card_stats AS SELECT card_category, "
+                    + newId + " AS card_id, picked, banned, won, updated_at FROM card_stats WHERE " + filter);
+            st.executeUpdate("DELETE FROM card_stats WHERE " + filter);
+            st.executeUpdate("INSERT INTO card_stats SELECT * FROM migrated_card_stats WHERE 1 "
+                    + "ON CONFLICT(card_category,card_id) DO UPDATE SET picked=picked+excluded.picked, "
+                    + "banned=banned+excluded.banned, won=won+excluded.won, updated_at=MAX(updated_at,excluded.updated_at)");
+            st.execute("DROP TABLE migrated_card_stats");
+        }
+    }
+
+    private static void migrateCardIdentity(Connection c) throws SQLException {
+        try (Statement st = c.createStatement()) {
+            List<String> detailTables = List.of("match_card_events", "match_card_usage");
+            boolean oldStats = hasLegacyCardIds(st, "card_stats");
+            boolean oldEvents = hasLegacyCardIds(st, "match_card_events");
+            boolean oldUsage = hasLegacyCardIds(st, "match_card_usage");
+            if (!oldStats && !oldEvents && !oldUsage) return;
+
+            st.execute("CREATE TEMP TABLE card_migration(old_id INTEGER PRIMARY KEY, category TEXT NOT NULL, card_id INTEGER NOT NULL, zombie_usage_category TEXT NOT NULL, zombie_usage_id INTEGER NOT NULL)");
+            for (String table : List.of("card_stats", "match_card_events", "match_card_usage")) {
+                if (!hasLegacyCardIds(st, table)) continue;
+                try (Statement read = c.createStatement(); ResultSet rows = read.executeQuery("SELECT DISTINCT seed_type FROM " + table);
+                     PreparedStatement put = c.prepareStatement("INSERT OR IGNORE INTO card_migration VALUES (?, ?, ?, ?, ?)")) {
+                    while (rows.next()) {
+                        int oldId = rows.getInt(1);
+                        Card card = SeedTypeNames.legacyCard(oldId);
+                        if (card == null) continue;
+                        put.setInt(1, oldId);
+                        put.setString(2, card.category().name());
+                        put.setInt(3, card.id());
+                        // Older touch clients sent bare ZombieType values in zombie_use.
+                        Card zombieUsage = SeedTypeNames.settlementZombieUsage(oldId, false, 3227);
+                        if (zombieUsage == null) zombieUsage = card;
+                        put.setString(4, zombieUsage.category().name());
+                        put.setInt(5, zombieUsage.id());
+                        put.addBatch();
+                    }
+                    put.executeBatch();
+                }
             }
-            ps.executeBatch();
+            for (String table : detailTables) {
+                if (!hasLegacyCardIds(st, table)) continue;
+                st.executeUpdate("DELETE FROM " + table + " WHERE seed_type NOT IN (SELECT old_id FROM card_migration)");
+                st.execute("ALTER TABLE " + table + " RENAME COLUMN seed_type TO card_id");
+                st.execute("ALTER TABLE " + table + " ADD COLUMN card_category TEXT NOT NULL DEFAULT 'SPECIAL'");
+                String identity = "match_card_usage".equals(table)
+                        ? "card_id=CASE WHEN d.side='ZOMBIE' THEN m.zombie_usage_id ELSE m.card_id END, " +
+                          "card_category=CASE WHEN d.side='ZOMBIE' THEN m.zombie_usage_category ELSE m.category END"
+                        : "card_id=m.card_id, card_category=m.category";
+                st.execute("UPDATE " + table + " AS d SET " + identity + " FROM card_migration m WHERE d.card_id=m.old_id");
+            }
+            st.execute("DROP INDEX IF EXISTS idx_events_match_side_type_seed");
+            st.execute("DROP INDEX IF EXISTS idx_usage_match_side_seed");
+            if (oldStats) {
+                st.execute("ALTER TABLE card_stats RENAME TO legacy_card_stats");
+                createCardStats(st);
+                st.execute("INSERT INTO card_stats SELECT m.category, m.card_id, SUM(s.picked), SUM(s.banned), " +
+                        "SUM(s.won), MAX(s.updated_at) FROM legacy_card_stats s JOIN card_migration m ON m.old_id=s.seed_type " +
+                        "GROUP BY m.category, m.card_id");
+                st.execute("DROP TABLE legacy_card_stats");
+            }
+            st.execute("DROP TABLE card_migration");
+        }
+    }
+
+    private static void migrateDeckIds(Connection c, boolean migrateLegacyPlants) throws SQLException {
+        // Migrate both bare TV numbers and the previous category:ID keys.
+        String filter = migrateLegacyPlants ? "" : " WHERE instr('|'||deck_ids||'|','|SPECIAL:61|')>0"
+                + " OR instr('|'||deck_ids||'|','|SPECIAL:91|')>0";
+        try (Statement read = c.createStatement();
+             ResultSet rows = read.executeQuery("SELECT match_id, side, deck_ids FROM match_decks" + filter + " ORDER BY match_id, side");
+             PreparedStatement update = c.prepareStatement("UPDATE match_decks SET deck_ids=? WHERE match_id=? AND side=?")) {
+            int count = 0;
+            while (rows.next()) {
+                String oldDeck = rows.getString(3);
+                if (oldDeck.isEmpty()) continue;
+                Set<Card> cards = new java.util.TreeSet<>();
+                for (String key : oldDeck.split("\\|")) {
+                    Card card;
+                    if (key.indexOf(':') < 0) {
+                        card = SeedTypeNames.legacyCard(Integer.parseInt(key));
+                    } else {
+                        card = SeedTypeNames.parseCardKey(key);
+                        boolean oldPlant = migrateLegacyPlants && card.category() == SeedTypeNames.Category.PLANT
+                                && SeedTypeNames.isLegacyExtendedPlant(card.id());
+                        boolean oldSpecialCard = card.category() == SeedTypeNames.Category.SPECIAL
+                                && (card.id() == SeedTypeNames.LEGACY_GRAVESTONE_SEED || card.id() == SeedTypeNames.LEGACY_MOUND_SEED);
+                        if (oldPlant || oldSpecialCard) card = SeedTypeNames.legacyCard(card.id());
+                    }
+                    if (card != null) cards.add(card);
+                }
+                String newDeck = normalizeDeckIds(cards);
+                if (newDeck.equals(oldDeck)) continue;
+                update.setString(1, newDeck);
+                update.setLong(2, rows.getLong(1));
+                update.setString(3, rows.getString(2));
+                update.addBatch();
+                if (++count % 1000 == 0) update.executeBatch();
+            }
+            update.executeBatch();
         }
     }
 
@@ -412,31 +487,31 @@ final class MetricsStore {
             ordered.addAll(events);
         }
         ordered.sort(java.util.Comparator.comparingInt(AnalyticsCollector.MatchEvent::seq));
-        java.util.LinkedHashSet<Integer> plantDeck = new java.util.LinkedHashSet<>();
-        java.util.LinkedHashSet<Integer> zombieDeck = new java.util.LinkedHashSet<>();
+        java.util.LinkedHashSet<Card> plantDeck = new java.util.LinkedHashSet<>();
+        java.util.LinkedHashSet<Card> zombieDeck = new java.util.LinkedHashSet<>();
         for (AnalyticsCollector.MatchEvent event : ordered) {
             if (!"PICK".equals(event.eventType())) continue;
             if ("PLANT".equals(event.side()) && plantDeck.size() < slotCount) {
-                plantDeck.add(event.seedType());
+                plantDeck.add(event.card());
             } else if ("ZOMBIE".equals(event.side()) && zombieDeck.size() < slotCount) {
-                zombieDeck.add(event.seedType());
+                zombieDeck.add(event.card());
             }
         }
         return new DeckBuild(plantDeck, zombieDeck, slotCount);
     }
 
-    private static String normalizeDeckIds(Set<Integer> seeds) {
-        java.util.List<Integer> sorted = new java.util.ArrayList<>(seeds);
+    private static String normalizeDeckIds(Set<Card> seeds) {
+        java.util.List<Card> sorted = new java.util.ArrayList<>(seeds);
         java.util.Collections.sort(sorted);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < sorted.size(); i++) {
             if (i > 0) sb.append('|');
-            sb.append(sorted.get(i));
+            sb.append(sorted.get(i).key());
         }
         return sb.toString();
     }
 
-    private record DeckBuild(Set<Integer> plantDeck, Set<Integer> zombieDeck, int slotCount) {
+    private record DeckBuild(Set<Card> plantDeck, Set<Card> zombieDeck, int slotCount) {
     }
 
     private static String boolText(boolean v) {

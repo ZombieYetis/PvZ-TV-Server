@@ -1230,3 +1230,9 @@ D个痛快
 
 [STATUS_RECONNECT_VERIFYING]
 正在验证玩家身份……
+
+[CHILI_BEAN]
+巴豆
+
+[SNAPDRAGON]
+火龙草

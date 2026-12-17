@@ -30,13 +30,13 @@ public class ServerIntegrationTest {
                 }
             }
             assertEquals("ERR", metrics(base, "SETTLE|broken\n"));
-            String settlement = "SETTLE|integration-test|1|PLANT_WIN|100|0,P,K,0|plant_name=Test&netplay_version=3227\n";
+            String settlement = "SETTLE|integration-test|1|PLANT_WIN|100|0,P,K,0|plant_name=Test&netplay_version=3229\n";
             assertEquals("OK", metrics(base, settlement));
             assertEquals("OK_DUP", metrics(base, settlement));
             assertEquals("OK", metrics(base, "SETTLE|event-limit|1|PLANT_WIN|100|"
-                    + "0,P,K,0;".repeat(512) + "|plant_name=Test&netplay_version=3227\n"));
+                    + "0,P,K,0;".repeat(512) + "|plant_name=Test&netplay_version=3229\n"));
             for (String version : List.of("", "&netplay_version=3228", "&netplay_version=3307",
-                    "&netplay_version=3307&netplay_version=3227")) {
+                    "&netplay_version=3307&netplay_version=3229")) {
                 assertEquals("ERR", metrics(base, "SETTLE|rejected-version|1|PLANT_WIN|100|0,P,K,0"
                         + "|plant_name=WrongVersion" + version + "\n"));
             }
@@ -64,21 +64,92 @@ public class ServerIntegrationTest {
         }
     }
 
+    @Test public void nativeAndLegacyCardIdsShareStatistics() throws Exception {
+        int base = availableBase();
+        Path directory = Files.createTempDirectory(Path.of("target"), "metrics-card-ids-").toAbsolutePath();
+        Process process = startServer(base, directory, "--metrics-versions=3227,3229,3232,3233,3234,3235");
+        try {
+            awaitReady(base, process);
+            int door = 0x20000000 | 6;
+            int shortDoor = 0x2000 | 6;
+            int controlledDoor = 0x4000 | 6;
+            int backupDancer = 0x20000000 | 9;
+            int invalid = 0x60000000 | 6;
+            String legacy = "bg=0&netplay_version=3227&game_mode=NORMAL&plant_use=200:3&zombie_use=6:4,52:2";
+            String nativeIds = "bg=0&netplay_version=3229&game_mode=NORMAL&plant_use=48:5&zombie_use="
+                    + door + ":7,50:3,9:2&card_id_format=native";
+            assertEquals("OK", metrics(base, "SETTLE|old-cards|1|ZOMBIE_WIN|100|0,P,K,200;1,Z,K,69|" + legacy + "\n"));
+            assertEquals("OK", metrics(base, "SETTLE|native-cards|1|ZOMBIE_WIN|100|0,Z,K,48;1,P,K," + door
+                    + ";2,P,K," + backupDancer + ";3,Z,B," + invalid + "|" + nativeIds + "\n"));
+            assertEquals("OK", metrics(base, "SETTLE|short-cards|1|ZOMBIE_WIN|100|0,Z,K," + shortDoor
+                    + ";1,P,K,6;2,P,K,60;3,P,K,61;5,Z,K,75;6,Z,B," + (0x6000 | 6)
+                    + "|bg=0&netplay_version=3233&game_mode=NORMAL&plant_use=6:4,60:1&zombie_use=" + shortDoor + ":3,75:2\n"));
+            assertEquals("OK", metrics(base, "SETTLE|controlled-cards|1|ZOMBIE_WIN|100|0,Z,K," + controlledDoor
+                    + "|bg=0&netplay_version=3233&card_id_format=native&game_mode=NORMAL\n"));
+            assertEquals("OK", metrics(base, "SETTLE|previous-width|1|PLANT_WIN|100|0,P,K,60;1,P,K,61;2,Z,K," + door
+                    + "|bg=0&netplay_version=3232&card_id_format=native\n"));
+            assertEquals("OK", metrics(base, "SETTLE|classic-card|1|ZOMBIE_WIN|100|0,Z,K,73|"
+                    + "bg=0&netplay_version=3229&game_mode=LEGACY&card_id_format=native\n"));
+
+            assertEquals("OK", metrics(base, "SETTLE|previous-cards|1|PLANT_WIN|100|0,P,K,48;1,P,K,60;2,P,B,61;3,Z,K," + shortDoor
+                    + ";4,Z,K,76;5,Z,B,4096;6,Z,K,77|bg=0&netplay_version=3234&card_id_format=native&plant_use=48:2,60:3,61:4&zombie_use="
+                    + shortDoor + ":5,76:3,77:2\n"));
+            assertEquals("OK", metrics(base, "SETTLE|legacy-graves|1|ZOMBIE_WIN|100|0,Z,K,61;1,Z,K,91;2,Z,K,113|"
+                    + "bg=0&netplay_version=3227&zombie_use=61:1,91:1,113:100\n"));
+            assertEquals("OK", metrics(base, "SETTLE|fixed-graves|1|ZOMBIE_WIN|100|0,Z,K,4096;1,Z,K,4097;2,Z,K,62|"
+                    + "bg=0&netplay_version=3235&zombie_use=4096:4,4097:6,62:100\n"));
+
+            String filters = "&extra_packet=false&ban_mode=false&mode=DAY";
+            String zombies = httpGet(base + 4000, "/api/card-stats?side=ZOMBIE" + filters);
+            assertTrue(zombies, zombies.contains("\"card_category\":\"ZOMBIE\",\"card_id\":6,\"picked\":6,\"banned\":0,\"won\":4"));
+            String plants = httpGet(base + 4000, "/api/card-stats?side=PLANT" + filters);
+            assertTrue(plants, plants.contains("\"card_category\":\"PLANT\",\"card_id\":6,\"picked\":1"));
+            assertTrue(plants, plants.contains("\"card_category\":\"PLANT\",\"card_id\":60"));
+            assertTrue(plants, plants.contains("\"card_category\":\"PLANT\",\"card_id\":61"));
+            assertTrue(plants, plants.contains("\"card_category\":\"PLANT\",\"card_id\":48"));
+            assertTrue(zombies, zombies.contains("\"card_category\":\"SPECIAL\",\"card_id\":0,\"picked\":3,\"banned\":0,\"won\":3"));
+            assertTrue(zombies, zombies.contains("\"card_category\":\"SPECIAL\",\"card_id\":1,\"picked\":3,\"banned\":0,\"won\":2"));
+            assertFalse(zombies, zombies.contains("\"card_category\":\"SPECIAL\",\"card_id\":2,"));
+            assertFalse(zombies, zombies.contains("\"card_category\":\"SPECIAL\",\"card_id\":113,"));
+            assertTrue(zombies, zombies.contains("\"seed_en\":\"SCREEN_DOOR_ZOMBIE\""));
+            assertTrue(zombies, zombies.contains("\"card_category\":\"ZOMBIE\",\"card_id\":9,"));
+            assertFalse(zombies, zombies.contains("\"card_id\":" + invalid + ","));
+            assertFalse(plants, plants.contains("\"seed_type\""));
+            try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db"));
+                 var statement = db.createStatement();
+                 var rows = statement.executeQuery("SELECT card_category, card_id, SUM(use_count) AS used "
+                         + "FROM match_card_usage GROUP BY card_category, card_id ORDER BY card_category, card_id")) {
+                String[] categories = {"PLANT", "PLANT", "PLANT", "PLANT", "SPECIAL", "SPECIAL", "ZOMBIE", "ZOMBIE", "ZOMBIE"};
+                int[][] totals = {{6, 4}, {48, 10}, {60, 4}, {61, 4}, {0, 7}, {1, 10}, {6, 19}, {9, 2}, {50, 5}};
+                for (int i = 0; i < totals.length; i++) {
+                    assertTrue(rows.next());
+                    assertEquals(categories[i], rows.getString("card_category"));
+                    assertEquals(totals[i][0], rows.getInt("card_id"));
+                    assertEquals(totals[i][1], rows.getInt("used"));
+                }
+                assertFalse(rows.next());
+            }
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+    }
+
     @Test public void acceptsAdditionalExplicitlyConfiguredSettlementVersions() throws Exception {
         int base = availableBase();
         Path directory = Files.createTempDirectory(Path.of("target"), "metrics-version-allowlist-").toAbsolutePath();
-        Process process = startServer(base, directory, "--metrics-versions=3227,3307");
+        Process process = startServer(base, directory, "--metrics-versions=3229,3307");
         try {
             awaitReady(base, process);
-            for (int version : List.of(3227, 3307, 3228)) {
-                assertEquals(version == 3228 ? "ERR" : "OK", metrics(base,
+            for (int version : List.of(3227, 3229, 3307, 3228)) {
+                assertEquals(version == 3229 || version == 3307 ? "OK" : "ERR", metrics(base,
                         "SETTLE|allowlist-" + version + "|1|PLANT_WIN|100||netplay_version=" + version + "\n"));
             }
             try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db"));
                  var statement = db.createStatement();
                  var rows = statement.executeQuery("SELECT netplay_version FROM match_results ORDER BY netplay_version")) {
                 assertTrue(rows.next());
-                assertEquals(3227, rows.getLong(1));
+                assertEquals(3229, rows.getLong(1));
                 assertTrue(rows.next());
                 assertEquals(3307, rows.getLong(1));
                 assertFalse(rows.next());
@@ -87,6 +158,83 @@ public class ServerIntegrationTest {
             process.destroyForcibly();
             assertTrue(process.waitFor(10, TimeUnit.SECONDS));
         }
+    }
+
+    @Test public void migratesPreviouslyCategorizedPlantIdsOnlyOnce() throws Exception {
+        verifyCategorizedCardMigration(0);
+        verifyCategorizedCardMigration(1);
+    }
+
+    private void verifyCategorizedCardMigration(int schemaVersion) throws Exception {
+        Path directory = Files.createTempDirectory(Path.of("target"), "metrics-categorized-upgrade-").toAbsolutePath();
+        String settlement = "SETTLE|historical|1|PLANT_WIN|100||netplay_version=3227\n";
+        int base = availableBase();
+        Process process = startServer(base, directory);
+        try {
+            awaitReady(base, process);
+            assertEquals("OK", metrics(base, settlement));
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+
+        String dbUrl = "jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db");
+        try (var db = java.sql.DriverManager.getConnection(dbUrl); var st = db.createStatement()) {
+            st.execute("PRAGMA user_version=" + schemaVersion);
+            int iceberg = schemaVersion == 0 ? 200 : 48;
+            int chili = schemaVersion == 0 ? 212 : 60;
+            int snapdragon = schemaVersion == 0 ? 213 : 61;
+            st.execute("INSERT INTO match_card_events(match_id,seq,side,event_type,card_category,card_id,created_at) VALUES "
+                    + "(1,0,'PLANT','PICK','PLANT'," + iceberg + ",'old'),(1,1,'PLANT','BAN','PLANT'," + chili + ",'old'),"
+                    + "(1,2,'PLANT','PICK','PLANT'," + snapdragon + ",'old'),(1,3,'ZOMBIE','PICK','SPECIAL',61,'old'),"
+                    + "(1,4,'ZOMBIE','PICK','SPECIAL',91,'old')");
+            st.execute("INSERT INTO match_card_usage(match_id,side,card_category,card_id,use_count,created_at) VALUES "
+                    + "(1,'PLANT','PLANT'," + snapdragon + ",5,'old'),(1,'ZOMBIE','SPECIAL',61,2,'old'),"
+                    + "(1,'ZOMBIE','SPECIAL',91,3,'old')");
+            st.execute("INSERT INTO card_stats VALUES ('PLANT',61,"
+                    + (schemaVersion == 0 ? "2,0,2" : "5,2,3") + ",'2026-11-01'),"
+                    + "('SPECIAL',61,1,0,0,'2026-10-01'),('SPECIAL',91,1,0,1,'2026-10-01')");
+            if (schemaVersion == 0) st.execute("INSERT INTO card_stats VALUES ('PLANT',213,3,2,1,'2026-10-01')");
+            st.execute("INSERT INTO match_decks VALUES (1,'PLANT','PLANT:" + iceberg + "|PLANT:" + snapdragon + "','old'),"
+                    + "(1,'ZOMBIE','ZOMBIE:0|SPECIAL:61|SPECIAL:91','old')");
+        }
+
+        for (int restart = 0; restart < 2; restart++) {
+            base = availableBase();
+            process = startServer(base, directory);
+            try {
+                awaitReady(base, process);
+                assertEquals("OK_DUP", metrics(base, settlement));
+                try (var db = java.sql.DriverManager.getConnection(dbUrl); var st = db.createStatement()) {
+                    assertSqlRows(st, "SELECT card_category,card_id,event_type FROM match_card_events ORDER BY seq",
+                            "PLANT:48:PICK", "PLANT:60:BAN", "PLANT:61:PICK", "SPECIAL:0:PICK", "SPECIAL:1:PICK");
+                    assertSqlRows(st, "SELECT card_category,card_id,use_count FROM match_card_usage ORDER BY card_category,card_id",
+                            "PLANT:61:5", "SPECIAL:0:2", "SPECIAL:1:3");
+                    assertSqlRows(st, "SELECT card_category,card_id,picked,banned,won,updated_at FROM card_stats ORDER BY card_category,card_id",
+                            "PLANT:61:5:2:3:2026-11-01", "SPECIAL:0:1:0:0:2026-10-01", "SPECIAL:1:1:0:1:2026-10-01");
+                    assertSqlRows(st, "SELECT deck_ids FROM match_decks ORDER BY side", "PLANT:48|PLANT:61", "ZOMBIE:0|SPECIAL:0|SPECIAL:1");
+                    assertSqlRows(st, "PRAGMA user_version", "2");
+                }
+            } catch (Throwable error) {
+                throw new AssertionError("Server log:\n" + Files.readString(directory.resolve("server.log")), error);
+            } finally {
+                process.destroyForcibly();
+                assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    private static void assertSqlRows(java.sql.Statement st, String sql, String... expected) throws Exception {
+        List<String> actual = new ArrayList<>();
+        try (var rows = st.executeQuery(sql)) {
+            int columns = rows.getMetaData().getColumnCount();
+            while (rows.next()) {
+                StringJoiner row = new StringJoiner(":");
+                for (int i = 1; i <= columns; i++) row.add(rows.getString(i));
+                actual.add(row.toString());
+            }
+        }
+        assertEquals(sql, List.of(expected), actual);
     }
 
     @Test public void upgradesAnExistingDatabaseWithoutLosingMatchesAndCanRestart() throws Exception {
@@ -107,6 +255,24 @@ public class ServerIntegrationTest {
                     + "plant_name TEXT NOT NULL DEFAULT '',zombie_name TEXT NOT NULL DEFAULT '',finished_at TEXT NOT NULL)");
             st.execute("INSERT INTO match_results(settle_id,room_id,winner,plant_name,finished_at) "
                     + "VALUES('before-version',1,'PLANT','Historical','2026-10-01T00:00:00Z')");
+            st.execute("UPDATE match_results SET bg='DAY' WHERE id=1");
+            st.execute("CREATE TABLE match_card_events (id INTEGER PRIMARY KEY AUTOINCREMENT, match_id INTEGER NOT NULL, "
+                    + "seq INTEGER NOT NULL, side TEXT NOT NULL, event_type TEXT NOT NULL, seed_type INTEGER NOT NULL, "
+                    + "seed_name TEXT NOT NULL DEFAULT 'UnknownSeed', created_at TEXT NOT NULL)");
+            st.execute("CREATE INDEX idx_events_match_side_type_seed ON match_card_events(match_id,side,event_type,seed_type)");
+            st.execute("CREATE TABLE match_card_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, match_id INTEGER NOT NULL, "
+                    + "side TEXT NOT NULL, seed_type INTEGER NOT NULL, seed_name TEXT NOT NULL DEFAULT 'UnknownSeed', "
+                    + "use_count INTEGER NOT NULL, created_at TEXT NOT NULL)");
+            st.execute("CREATE TABLE card_stats (seed_type INTEGER PRIMARY KEY, picked INTEGER NOT NULL DEFAULT 0, "
+                    + "banned INTEGER NOT NULL DEFAULT 0, won INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)");
+            st.execute("CREATE TABLE match_decks (match_id INTEGER NOT NULL, side TEXT NOT NULL, "
+                    + "deck_ids TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(match_id, side))");
+            st.execute("INSERT INTO match_card_events(match_id,seq,side,event_type,seed_type,created_at) VALUES "
+                    + "(1,0,'PLANT','PICK',6,'old'),(1,1,'ZOMBIE','PICK',69,'old'),(1,2,'ZOMBIE','BAN',69,'old')");
+            st.execute("INSERT INTO match_card_usage(match_id,side,seed_type,use_count,created_at) VALUES "
+                    + "(1,'PLANT',6,2,'old'),(1,'ZOMBIE',6,5,'old'),(1,'ZOMBIE',52,3,'old')");
+            st.execute("INSERT INTO card_stats VALUES (6,1,0,1,'old'),(69,1,1,0,'old')");
+            st.execute("INSERT INTO match_decks VALUES (1,'ZOMBIE','61|62|64|67|69','old')");
         }
         for (int restart = 0; restart < 2; restart++) {
             int base = availableBase();
@@ -114,20 +280,45 @@ public class ServerIntegrationTest {
             try {
                 awaitReady(base, process);
                 assertEquals(restart == 0 ? "OK" : "OK_DUP", metrics(base,
-                        "SETTLE|after-version|1|PLANT_WIN|100||game_mode=NORMAL&netplay_version=3227\n"));
-                assertEquals("{\"items\":[3227]}", httpGet(base + 4000, "/api/versions"));
+                        "SETTLE|after-version|1|ZOMBIE_WIN|100|0,P,K,6;1,Z,K,75;2,Z,K,8192;3,Z,K,8194;4,Z,K,8193;5,Z,K,8198"
+                                + "|bg=0&game_mode=NORMAL&netplay_version=3233&zombie_use=8198:7\n"));
+                assertEquals("{\"items\":[3233]}", httpGet(base + 4000, "/api/versions"));
                 assertTrue(httpGet(base + 4000, "/api/recent-matches").contains("Historical"));
-                assertFalse(httpGet(base + 4000, "/api/recent-matches?netplay_version=3227").contains("Historical"));
-                try (java.sql.Connection conn = java.sql.DriverManager.getConnection(dbUrl);
-                     java.sql.Statement st = conn.createStatement();
-                     java.sql.ResultSet rs = st.executeQuery("SELECT settle_id,netplay_version FROM match_results ORDER BY id")) {
-                    assertTrue(rs.next());
-                    assertEquals("before-version", rs.getString(1));
-                    assertEquals(0, rs.getLong(2));
-                    assertTrue(rs.next());
-                    assertEquals("after-version", rs.getString(1));
-                    assertEquals(3227, rs.getLong(2));
-                    assertFalse(rs.next());
+                assertFalse(httpGet(base + 4000, "/api/recent-matches?netplay_version=3233").contains("Historical"));
+                String filters = "&extra_packet=false&ban_mode=false&mode=DAY";
+                String zombies = httpGet(base + 4000, "/api/card-stats?side=ZOMBIE" + filters);
+                assertTrue(zombies, zombies.contains("\"card_category\":\"ZOMBIE\",\"card_id\":6,\"picked\":2,\"banned\":1,\"won\":1"));
+                String decks = httpGet(base + 4000, "/api/top-decks?side=ZOMBIE" + filters);
+                assertTrue(decks, decks.contains("\"card_keys\":\"ZOMBIE:0|ZOMBIE:1|ZOMBIE:2|ZOMBIE:6|SPECIAL:0\""));
+                assertFalse(decks, decks.contains("\"deck_ids\""));
+                assertTrue(decks, decks.contains("\"plays\":2,\"wins\":1"));
+                try (var conn = java.sql.DriverManager.getConnection(dbUrl); var st = conn.createStatement()) {
+                    try (var rs = st.executeQuery("SELECT settle_id,netplay_version FROM match_results ORDER BY id")) {
+                        assertTrue(rs.next());
+                        assertEquals("before-version", rs.getString(1));
+                        assertEquals(0, rs.getLong(2));
+                        assertTrue(rs.next());
+                        assertEquals("after-version", rs.getString(1));
+                        assertEquals(3233, rs.getLong(2));
+                        assertFalse(rs.next());
+                    }
+                    try (var rs = st.executeQuery("SELECT picked,banned,won FROM card_stats WHERE card_id=6 ORDER BY card_category")) {
+                        for (int[] totals : new int[][]{{2, 0, 1}, {2, 1, 1}}) {
+                            assertTrue(rs.next());
+                            for (int i = 0; i < totals.length; i++) assertEquals(totals[i], rs.getInt(i + 1));
+                        }
+                        assertFalse(rs.next());
+                    }
+                    try (var rs = st.executeQuery("SELECT SUM(use_count) FROM match_card_usage "
+                            + "WHERE card_category='ZOMBIE' AND card_id=6")) {
+                        assertTrue(rs.next());
+                        assertEquals(12, rs.getInt(1));
+                    }
+                    try (var rs = st.executeQuery("SELECT SUM(use_count) FROM match_card_usage "
+                            + "WHERE card_category='ZOMBIE' AND card_id=50")) {
+                        assertTrue(rs.next());
+                        assertEquals(3, rs.getInt(1));
+                    }
                 }
             } catch (Throwable error) {
                 throw new AssertionError("Server log:\n" + Files.readString(directory.resolve("server.log")), error);
@@ -462,30 +653,35 @@ public class ServerIntegrationTest {
     private void verifyExtendedCardStatistics(int base) throws Exception {
         // Bundled game strings provide localized names without external files.
         String names = httpGet(base + 4000, "/api/seed-names");
-        assertTrue(names.contains("\"seed_type\":209,\"en\":\"ENDURIAN\",\"zh\":\"榴莲\""));
-        assertTrue(names.contains("\"seed_type\":102,\"en\":\"CROSSING_GUARD_ZOMBIE\",\"zh\":\"交通协管僵尸\""));
-        assertTrue(names.contains("\"seed_type\":106,\"en\":\"PIGEON_FEEDER_ZOMBIE\",\"zh\":\"喂鸽僵尸\""));
-        assertTrue(names.contains("\"seed_type\":211,\"en\":\"LIGHTNING_REED\",\"zh\":\"闪电芦苇\""));
-        for (int excluded : new int[]{107, 108, 109, 110, 111, 112, 212, 213, 214}) {
-            assertFalse(names.contains("\"seed_type\":" + excluded + ","));
-        }
+        assertTrue(names.contains("\"card_category\":\"PLANT\",\"card_id\":57,\"en\":\"ENDURIAN\",\"zh\":\"榴莲\""));
+        assertTrue(names.contains("\"card_category\":\"ZOMBIE\",\"card_id\":50,\"en\":\"CROSSING_GUARD_ZOMBIE\",\"zh\":\"交通协管僵尸\""));
+        assertTrue(names.contains("\"card_category\":\"ZOMBIE\",\"card_id\":54,\"en\":\"PIGEON_FEEDER_ZOMBIE\",\"zh\":\"喂鸽僵尸\""));
+        assertTrue(names.contains("\"card_category\":\"PLANT\",\"card_id\":59,\"en\":\"LIGHTNING_REED\",\"zh\":\"闪电芦苇\""));
+        assertTrue(names.contains("\"card_category\":\"PLANT\",\"card_id\":60,\"en\":\"CHILI_BEAN\",\"zh\":\"巴豆\","
+                + "\"image_url\":\"/assets/cards/SEED_PACKET_PLANT_60.PNG\""));
+        assertTrue(names.contains("\"card_category\":\"PLANT\",\"card_id\":61,\"en\":\"SNAPDRAGON\",\"zh\":\"火龙草\""));
+        assertTrue(names.contains("\"card_category\":\"SPECIAL\",\"card_id\":0,\"en\":\"ZOMBIE_GRAVESTONE\""));
+        assertTrue(names.contains("\"card_category\":\"SPECIAL\",\"card_id\":1,\"en\":\"ZOMBIE_MOUND\""));
+        assertTrue(names.contains("\"card_category\":\"PLANT\",\"card_id\":48,\"en\":\"ICEBERG_LETTUCE\",\"zh\":\"冰冻生菜\","
+                + "\"image_url\":\"/assets/cards/SEED_PACKET_PLANT_48.PNG\""));
+        assertFalse(names.contains("\"seed_type\""));
 
         // Use deliberately reversed side labels to verify classification by the game's card IDs.
         String events = "0,Z,K,209;1,Z,K,210;2,Z,K,1;3,Z,K,211;4,Z,K,0;"
                 + "5,P,K,102;6,P,K,103;7,P,K,104;8,P,K,62;9,P,K,106";
         String meta = "bg=0&addon_ep=0&addon_bp=1&addon_ban=0&plant_use=209:3,210:2&zombie_use=102:3,103:2"
-                + "&netplay_version=3227";
+                + "&netplay_version=3229";
         assertEquals("OK", metrics(base, "SETTLE|extended-cards|2|PLANT_WIN|100|" + events + "|" + meta + "\n"));
         String filters = "&extra_packet=false&ban_mode=false&mode=DAY";
         String plants = httpGet(base + 4000, "/api/card-stats?side=PLANT" + filters);
         String zombies = httpGet(base + 4000, "/api/card-stats?side=ZOMBIE" + filters);
         assertTrue(plants.contains("\"seed_en\":\"RED_STINGER\""));
         assertTrue(plants.contains("\"seed_en\":\"LIGHTNING_REED\""));
-        assertFalse(plants.contains("\"seed_type\":102,"));
+        assertFalse(plants.contains("\"card_category\":\"ZOMBIE\""));
         assertTrue(zombies.contains("\"seed_en\":\"SCIENTIST_ZOMBIE\""));
         assertTrue(zombies.contains("\"seed_en\":\"GRAVEDIGGER_ZOMBIE\""));
         assertTrue(zombies.contains("\"seed_en\":\"PIGEON_FEEDER_ZOMBIE\""));
-        assertFalse(zombies.contains("\"seed_type\":209,"));
+        assertFalse(zombies.contains("\"card_category\":\"PLANT\""));
         String decks = httpGet(base + 4000, "/api/top-decks?side=PLANT" + filters);
         assertTrue(decks.contains("\"core_en\":\"ENDURIANRED_STINGER\""));
     }
@@ -501,9 +697,9 @@ public class ServerIntegrationTest {
             };
             assertEquals("OK", metrics(base, "SETTLE|mode-" + mode + "|3|" + winner + "|100|" + events
                     + "|bg=1&battle=10&game_mode=" + mode + "&addon_ep=0&addon_ban=0&plant_use=" + usage
-                    + "&plant_name=player-" + mode + "&netplay_version=3227\n"));
+                    + "&plant_name=player-" + mode + "&netplay_version=3229\n"));
         }
-        assertEquals("ERR", metrics(base, "SETTLE|invalid-mode|3|PLANT_WIN|100||game_mode=INVALID&netplay_version=3227\n"));
+        assertEquals("ERR", metrics(base, "SETTLE|invalid-mode|3|PLANT_WIN|100||game_mode=INVALID&netplay_version=3229\n"));
         try (java.sql.Connection conn = java.sql.DriverManager.getConnection(
                 "jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db"));
              java.sql.Statement st = conn.createStatement();
@@ -520,16 +716,16 @@ public class ServerIntegrationTest {
         }
         // An old balance-off match remains NORMAL; it must not be inferred to be CLASSIC.
         assertEquals("OK", metrics(base, "SETTLE|legacy-switches|3|PLANT_WIN|100|" + events
-                + "|bg=1&addon_es=0&addon_bp=0&addon_ep=0&addon_ban=0&plant_use=0:1,2:1&netplay_version=3227\n"));
+                + "|bg=1&addon_es=0&addon_bp=0&addon_ep=0&addon_ban=0&plant_use=0:1,2:1&netplay_version=3229\n"));
         // These must stay outside the selected map / ban / extra-slot scope.
         for (String variant : new String[]{"bg=0&addon_ep=0&addon_ban=0",
                 "bg=1&addon_ep=0&addon_ban=1", "bg=1&addon_ep=1&addon_ban=0"}) {
             assertEquals("OK", metrics(base, "SETTLE|other-" + variant + "|3|ZOMBIE_WIN|100|"
-                    + events + ";5,P,K,6|game_mode=NORMAL&" + variant + "&plant_use=3:500,4:400&netplay_version=3227\n"));
+                    + events + ";5,P,K,6|game_mode=NORMAL&" + variant + "&plant_use=3:500,4:400&netplay_version=3229\n"));
         }
         String filters = "?side=PLANT&extra_packet=false&ban_mode=false&mode=NIGHT";
         String cards = httpGet(base + 4000, "/api/card-stats" + filters);
-        assertTrue(cards, cards.contains("\"seed_type\":5,\"picked\":2,\"banned\":0,\"won\":2"));
+        assertTrue(cards, cards.contains("\"card_id\":5,\"picked\":2,\"banned\":0,\"won\":2"));
         assertTrue(cards, cards.contains("\"pick_rate\":1.000000"));
         String decks = httpGet(base + 4000, "/api/top-decks" + filters);
         assertTrue(decks, decks.contains("\"total_plays\":2"));
@@ -546,7 +742,7 @@ public class ServerIntegrationTest {
         }
         // A database with only shuffle data for this map must yield no dashboard statistics.
         assertEquals("OK", metrics(base, "SETTLE|shuffle-no-picks|3|PLANT_WIN|100||"
-                + "game_mode=SHUFFLE&bg=4&plant_use=0:2&addon_ep=0&addon_ban=0&netplay_version=3227\n"));
+                + "game_mode=SHUFFLE&bg=4&plant_use=0:2&addon_ep=0&addon_ban=0&netplay_version=3229\n"));
         String empty = "?mode=ROOF&extra_packet=false&ban_mode=false";
         assertEquals("{\"items\":[]}", httpGet(base + 4000, "/api/card-stats" + empty));
         assertEquals("{\"items\":[],\"total_plays\":0}", httpGet(base + 4000, "/api/top-decks" + empty));
@@ -572,10 +768,11 @@ public class ServerIntegrationTest {
         assertTrue(httpGet(base + 4000, "/site/data.js").contains("function renderDecks"));
         assertTrue(httpGet(base + 4000, "/site/ui/data-scene.webp").length() > 0);
         assertTrue(httpGet(base + 4000, "/assets/site/ui/data-scene.webp").length() > 0);
-        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_00.PNG", 200);
-        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_106.PNG", 200);
-        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_211.PNG", 200);
-        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_91_MOUND_LEVEL_0.PNG", 200);
+        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_PLANT_0.PNG", 200);
+        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_ZOMBIE_54.PNG", 200);
+        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_PLANT_59.PNG", 200);
+        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_PLANT_60.PNG", 200);
+        assertHttpStatus(base + 4000, "/assets/cards/SEED_PACKET_MOUND_LEVEL_0.PNG", 200);
         assertHttpStatus(base + 4000, "/assets/cards/%2e%2e%2fsite%2fdata.js", 404);
         String almanac = httpGet(base + 4000, "/almanac/");
         assertTrue(almanac.contains("<title>植物图鉴 · PvZ TV</title>"));
@@ -585,9 +782,9 @@ public class ServerIntegrationTest {
     }
 
     private void verifyVersionStatistics(int base, Path directory) throws Exception {
-        assertEquals("{\"items\":[3227]}", httpGet(base + 4000, "/api/versions"));
+        assertEquals("{\"items\":[3229]}", httpGet(base + 4000, "/api/versions"));
         String events = "0,P,K,0;1,P,K,2;2,P,K,3;3,P,K,4;4,P,K,5";
-        String meta = "bg=2&game_mode=NORMAL&addon_ep=0&addon_ban=0&netplay_version=3227";
+        String meta = "bg=2&game_mode=NORMAL&addon_ep=0&addon_ban=0&netplay_version=3229";
         assertEquals("OK", metrics(base, "SETTLE|v-legacy|5|ZOMBIE_WIN|100|" + events
                 + "|" + meta + "&plant_name=ver-unknown\n"));
         for (int version : new int[]{9, 10, 3212}) {
@@ -614,10 +811,10 @@ public class ServerIntegrationTest {
                 assertEquals(1, update.executeUpdate());
             }
         }
-        assertEquals("{\"items\":[3227,3212]}", httpGet(base + 4000, "/api/versions"));
+        assertEquals("{\"items\":[3229,3212]}", httpGet(base + 4000, "/api/versions"));
         String filters = "?side=PLANT&extra_packet=false&ban_mode=false&mode=POOL";
         String allCards = httpGet(base + 4000, "/api/card-stats" + filters);
-        assertTrue(allCards, allCards.contains("\"seed_type\":5,\"picked\":5,\"banned\":0,\"won\":2"));
+        assertTrue(allCards, allCards.contains("\"card_id\":5,\"picked\":5,\"banned\":0,\"won\":2"));
         String allDecks = httpGet(base + 4000, "/api/top-decks" + filters);
         assertTrue(allDecks, allDecks.contains("\"total_plays\":5"));
         assertTrue(allDecks, allDecks.contains("\"plays\":5,\"wins\":2"));
@@ -633,7 +830,7 @@ public class ServerIntegrationTest {
             int plays = version == 3212 ? 2 : 1;
             int wins = version == 10 ? 0 : 1;
             String cards = httpGet(base + 4000, "/api/card-stats" + selected);
-            assertTrue(cards, cards.contains("\"seed_type\":5,\"picked\":" + plays + ",\"banned\":0,\"won\":" + wins));
+            assertTrue(cards, cards.contains("\"card_id\":5,\"picked\":" + plays + ",\"banned\":0,\"won\":" + wins));
             assertTrue(cards, cards.contains("\"pick_rate\":1.000000"));
             String decks = httpGet(base + 4000, "/api/top-decks" + selected);
             assertTrue(decks, decks.contains("\"total_plays\":" + plays));
@@ -657,8 +854,8 @@ public class ServerIntegrationTest {
             assertEquals("{\"items\":[]}", httpGet(base + 4000, "/api/card-stats" + changed + "&netplay_version=3212"));
         }
         assertEquals("ERR", metrics(base, "SETTLE|v-invalid|5|PLANT_WIN|100||netplay_version=4294967296\n"));
-        assertEquals("OK", metrics(base, "SETTLE|v-new|5|PLANT_WIN|100||game_mode=NORMAL&netplay_version=3227\n"));
-        assertEquals("{\"items\":[3227,3212]}", httpGet(base + 4000, "/api/versions"));
+        assertEquals("OK", metrics(base, "SETTLE|v-new|5|PLANT_WIN|100||game_mode=NORMAL&netplay_version=3229\n"));
+        assertEquals("{\"items\":[3229,3212]}", httpGet(base + 4000, "/api/versions"));
         String dashboard = httpGet(base + 4000, "/data/");
         assertTrue(dashboard.contains("id=\"versionSel\""));
         assertTrue(dashboard.contains("value=\"all\""));

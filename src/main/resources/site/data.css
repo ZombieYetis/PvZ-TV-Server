@@ -97,6 +97,7 @@ body[data-theme="dark"] .side-switch { border-color: var(--line); background: va
 .deck-meta { flex: 0 0 auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .deck-cards { min-width: 0; grid-column: 2; display: grid; grid-template-columns: repeat(var(--deck-card-count), minmax(0, 1fr)); gap: 6px; width: 100%; max-width: calc(var(--deck-card-count) * 48px + (var(--deck-card-count) - 1) * 6px); }
 .deck-card { display: block; width: 100%; height: auto; aspect-ratio: 48 / 68; object-fit: contain; }
+.deck-card-name { display: grid; place-items: center; font-size: .75rem; text-align: center; overflow-wrap: anywhere; }
 .deck-empty { padding: 16px 4px; color: var(--muted); font-size: 14px; }
 .table-wrap { max-height: 398px; overflow: auto; scrollbar-color: #b2b79e transparent; scrollbar-width: thin; }
 table { width: 100%; min-width: 570px; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }

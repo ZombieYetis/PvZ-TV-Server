@@ -30,7 +30,10 @@ public class SeedTypeNamesTest {
         assertEquals("LIGHTNING_REED", SeedTypeNames.nameOf(211));
         assertEquals("闪电芦苇", SeedTypeNames.zhNameOf(211));
         assertTrue(SeedTypeNames.isPlantSeed(211));
-        assertEquals("UnknownSeed", SeedTypeNames.nameOf(212));
+        assertEquals("CHILI_BEAN", SeedTypeNames.nameOf(212));
+        assertEquals("\u5df4\u8c46", SeedTypeNames.zhNameOf(212));
+        assertEquals("SNAPDRAGON", SeedTypeNames.nameOf(213));
+        assertEquals("\u706b\u9f99\u8349", SeedTypeNames.zhNameOf(213));
         assertEquals("UnknownSeed", SeedTypeNames.nameOf(107));
         assertEquals("PIGEON_FEEDER_ZOMBIE", SeedTypeNames.nameOf(106));
         assertEquals("喂鸽僵尸", SeedTypeNames.zhNameOf(106));

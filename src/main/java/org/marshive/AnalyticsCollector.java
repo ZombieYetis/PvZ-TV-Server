@@ -1,6 +1,7 @@
 package org.marshive;
 
 import java.util.Set;
+import org.marshive.SeedTypeNames.Card;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
@@ -12,11 +13,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.nio.charset.StandardCharsets;
 
 final class AnalyticsCollector {
-    private static Set<Long> settlementVersions = Set.of(3227L);
+    private static Set<Long> settlementVersions = Set.of(3227L, 3229L, 3232L, 3233L);
     private static final int MAX_FINAL_PICKS_PER_SIDE = 8;
     private static final int MAX_EVENTS = 512;
     private static final int MAX_STATS_CARDS = 4096;
-    private static final ConcurrentHashMap<Integer, CardStats> STATS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Card, CardStats> STATS = new ConcurrentHashMap<>();
 
     private AnalyticsCollector() {
     }
@@ -88,17 +89,13 @@ final class AnalyticsCollector {
                     if (f.length < 4) continue;
                     int seq = Integer.parseInt(f[0].trim());
                     String eventType = normalizeEventType(f[2].trim());
-                    int seedType = Integer.parseInt(f[3].trim());
-                    String side = inferSide(seedType);
-                    if (side == null) side = normalizeSide(f[1].trim());
-                    if (side == null || eventType == null) continue;
-                    events.add(new MatchEvent(seq, side, eventType, seedType));
+                    Card card = SeedTypeNames.settlementCard(Integer.parseInt(f[3].trim()), meta.nativeCardIds, meta.netplayVersion);
+                    if (card == null || eventType == null) continue;
+                    events.add(new MatchEvent(seq, card.side(), eventType, card));
                 }
             }
 
-            Set<Integer> plantCards = collectFinalPicks(events, "PLANT");
-            Set<Integer> zombieCards = collectFinalPicks(events, "ZOMBIE");
-            MetricsStore.RecordResult dbResult = MetricsStore.recordMatch(settleId, roomId, plantWin, mainCounter, plantCards, zombieCards, events, meta);
+            MetricsStore.RecordResult dbResult = MetricsStore.recordMatch(settleId, roomId, plantWin, mainCounter, events, meta);
             if (dbResult == MetricsStore.RecordResult.DUPLICATE) return "OK_DUP";
             if (dbResult == MetricsStore.RecordResult.FAILED) return "ERR";
             applyStatsFromSettlement(events, plantWin);
@@ -114,6 +111,9 @@ final class AnalyticsCollector {
         if (raw == null || raw.isEmpty()) return m;
         String gameMode = null;
         String netplayVersion = null;
+        String cardIdFormat = null;
+        String plantUsage = null;
+        String zombieUsage = null;
         String[] items = raw.split("&");
         for (String kv : items) {
             if (kv == null || kv.isEmpty()) continue;
@@ -124,6 +124,11 @@ final class AnalyticsCollector {
             if ("netplay_version".equals(k)) {
                 if (netplayVersion != null) throw new IllegalArgumentException("Duplicate netplay_version");
                 netplayVersion = v;
+                continue;
+            }
+            if ("card_id_format".equals(k)) {
+                if (cardIdFormat != null) throw new IllegalArgumentException("Duplicate card_id_format");
+                cardIdFormat = v;
                 continue;
             }
             try {
@@ -165,10 +170,10 @@ final class AnalyticsCollector {
                         m.sunflowerLoss = Integer.parseInt(v);
                         break;
                     case "plant_use":
-                        parseUsage(v, "PLANT", m.usages);
+                        plantUsage = v;
                         break;
                     case "zombie_use":
-                        parseUsage(v, "ZOMBIE", m.usages);
+                        zombieUsage = v;
                         break;
                     case "plant_name":
                         m.plantName = urlDecode(v);
@@ -183,6 +188,14 @@ final class AnalyticsCollector {
             }
         }
         if (netplayVersion != null) m.netplayVersion = parseNetplayVersion(netplayVersion);
+        if (cardIdFormat != null && !"legacy".equals(cardIdFormat) && !"native".equals(cardIdFormat)) {
+            throw new IllegalArgumentException("Invalid card_id_format: " + cardIdFormat);
+        }
+        m.nativeCardIds = "native".equals(cardIdFormat)
+                || (cardIdFormat == null && m.netplayVersion >= 3230 && m.netplayVersion <= 3235);
+        parseUsage(plantUsage, "PLANT", m);
+        parseUsage(zombieUsage, "ZOMBIE", m);
+        if ("LEGACY".equals(gameMode)) gameMode = "CLASSIC";
         if (gameMode != null) {
             if (!Set.of("NORMAL", "SHUFFLE", "CLASSIC").contains(gameMode)) {
                 throw new IllegalArgumentException("Invalid game_mode: " + gameMode);
@@ -212,15 +225,23 @@ final class AnalyticsCollector {
         return version;
     }
 
-    private static void parseUsage(String raw, String side, List<CardUsage> out) {
+    private static void parseUsage(String raw, String side, SettlementMeta meta) {
         if (raw == null || raw.isEmpty()) return;
-        String[] pairs = raw.split(",");
-        for (String pair : pairs) {
+        boolean zombie = "ZOMBIE".equals(side);
+        for (String pair : raw.split(",")) {
             int p = pair.indexOf(':');
             if (p <= 0) continue;
-            int seed = Integer.parseInt(pair.substring(0, p).trim());
-            int count = Integer.parseInt(pair.substring(p + 1).trim());
-            if (count > 0) out.add(new CardUsage(side, seed, count));
+            try {
+                int id = Integer.parseInt(pair.substring(0, p).trim());
+                int count = Integer.parseInt(pair.substring(p + 1).trim());
+                Card card = zombie ? SeedTypeNames.settlementZombieUsage(id, meta.nativeCardIds, meta.netplayVersion)
+                        : SeedTypeNames.settlementCard(id, meta.nativeCardIds, meta.netplayVersion);
+                if (count > 0 && card != null && side.equals(card.side())) {
+                    meta.usages.add(new CardUsage(side, card, count));
+                }
+            } catch (NumberFormatException ignored) {
+                // A malformed usage entry does not discard the rest of the list.
+            }
         }
     }
 
@@ -244,19 +265,6 @@ final class AnalyticsCollector {
         return new String(buf, 0, w, StandardCharsets.UTF_8);
     }
 
-    private static String normalizeSide(String raw) {
-        String v = raw.toUpperCase(Locale.ROOT);
-        if ("Z".equals(v) || "ZOMBIE".equals(v)) return "ZOMBIE";
-        if ("P".equals(v) || "PLANT".equals(v)) return "PLANT";
-        return null;
-    }
-
-    private static String inferSide(int seedType) {
-        if (SeedTypeNames.isZombieSeed(seedType)) return "ZOMBIE";
-        if (SeedTypeNames.isPlantSeed(seedType)) return "PLANT";
-        return null;
-    }
-
     private static String normalizeEventType(String raw) {
         String v = raw.toUpperCase(Locale.ROOT);
         if ("B".equals(v) || "BAN".equals(v)) return "BAN";
@@ -264,36 +272,26 @@ final class AnalyticsCollector {
         return null;
     }
 
-    private static Set<Integer> collectFinalPicks(List<MatchEvent> events, String side) {
-        Set<Integer> out = new LinkedHashSet<>();
-        for (MatchEvent e : events) {
-            if (!side.equals(e.side)) continue;
-            if (!"PICK".equals(e.eventType)) continue;
-            if (out.size() < MAX_FINAL_PICKS_PER_SIDE) out.add(e.seedType);
-        }
-        return out;
-    }
-
     private static void applyStatsFromSettlement(List<MatchEvent> events, boolean plantWin) {
-        Set<Integer> plantPicks = new LinkedHashSet<>();
-        Set<Integer> zombiePicks = new LinkedHashSet<>();
+        Set<Card> plantPicks = new LinkedHashSet<>();
+        Set<Card> zombiePicks = new LinkedHashSet<>();
         for (MatchEvent e : events) {
             if ("BAN".equals(e.eventType)) {
-                CardStats s = stats(e.seedType);
+                CardStats s = stats(e.card);
                 if (s != null) s.disabled.incrementAndGet();
             } else if ("PICK".equals(e.eventType)) {
-                if ("PLANT".equals(e.side) && plantPicks.size() < MAX_FINAL_PICKS_PER_SIDE) plantPicks.add(e.seedType);
+                if ("PLANT".equals(e.side) && plantPicks.size() < MAX_FINAL_PICKS_PER_SIDE) plantPicks.add(e.card);
                 if ("ZOMBIE".equals(e.side) && zombiePicks.size() < MAX_FINAL_PICKS_PER_SIDE)
-                    zombiePicks.add(e.seedType);
+                    zombiePicks.add(e.card);
             }
         }
-        for (int seed : plantPicks) {
+        for (Card seed : plantPicks) {
             CardStats s = stats(seed);
             if (s == null) continue;
             s.picked.incrementAndGet();
             if (plantWin) s.won.incrementAndGet();
         }
-        for (int seed : zombiePicks) {
+        for (Card seed : zombiePicks) {
             CardStats s = stats(seed);
             if (s == null) continue;
             s.picked.incrementAndGet();
@@ -301,7 +299,7 @@ final class AnalyticsCollector {
         }
     }
 
-    private static synchronized CardStats stats(int seedType) {
+    private static synchronized CardStats stats(Card seedType) {
         CardStats existing = STATS.get(seedType);
         if (existing != null) return existing;
         if (STATS.size() >= MAX_STATS_CARDS) return null;
@@ -316,8 +314,8 @@ final class AnalyticsCollector {
         long totalBan = 0;
         long totalWin = 0;
 
-        for (Map.Entry<Integer, CardStats> e : STATS.entrySet()) {
-            int seed = e.getKey();
+        for (Map.Entry<Card, CardStats> e : STATS.entrySet()) {
+            Card seed = e.getKey();
             CardStats s = e.getValue();
             long picked = s.picked.get();
             long banned = s.disabled.get();
@@ -331,7 +329,7 @@ final class AnalyticsCollector {
 
         rows.sort(Comparator
                 .comparingLong(CardRow::picked).reversed()
-                .thenComparingInt(CardRow::seed));
+                .thenComparing(CardRow::seed));
 
         StringBuilder sb = new StringBuilder();
         sb.append("[CARD_METRICS] cards=").append(rows.size())
@@ -345,8 +343,8 @@ final class AnalyticsCollector {
             double targetRate = r.picked() <= 0 ? 0.0 : (double) r.banned() / (double) r.picked();
             double winRate = r.picked() <= 0 ? 0.0 : (double) r.won() / (double) r.picked();
             sb.append('\n')
-                    .append("[CARD] seed=").append(r.seed())
-                    .append("(").append(SeedTypeNames.nameOf(r.seed())).append(")")
+                    .append("[CARD] seed=").append(r.seed().key())
+                    .append("(").append(r.seed().name()).append(")")
                     .append(" pick=").append(r.picked())
                     .append(" ban=").append(r.banned())
                     .append(" win=").append(r.won())
@@ -364,8 +362,8 @@ final class AnalyticsCollector {
         long totalBan = 0;
         long totalWin = 0;
 
-        for (Map.Entry<Integer, CardStats> e : STATS.entrySet()) {
-            int seed = e.getKey();
+        for (Map.Entry<Card, CardStats> e : STATS.entrySet()) {
+            Card seed = e.getKey();
             CardStats s = e.getValue();
             long picked = s.picked.get();
             long banned = s.disabled.get();
@@ -379,7 +377,7 @@ final class AnalyticsCollector {
 
         rows.sort(Comparator
                 .comparingLong(CardRow::picked).reversed()
-                .thenComparingInt(CardRow::seed));
+                .thenComparing(CardRow::seed));
 
         StringBuilder sb = new StringBuilder();
         sb.append("[CARD_METRICS][").append(resultTag).append("] cards=").append(rows.size())
@@ -396,9 +394,9 @@ final class AnalyticsCollector {
             double banRate = totalBan <= 0 ? 0.0 : (double) r.banned() / (double) totalBan;
             double targetRate = r.picked() <= 0 ? 0.0 : (double) r.banned() / (double) r.picked();
             double winRate = r.picked() <= 0 ? 0.0 : (double) r.won() / (double) r.picked();
-            sb.append('\n').append(String.format(Locale.US, "%-5d %-18s %7d %7d %7d %9.2f%% %9.2f%% %11.2f%% %9.2f%%",
-                    r.seed(),
-                    clipName(SeedTypeNames.nameOf(r.seed()), 18),
+            sb.append('\n').append(String.format(Locale.US, "%-12s %-18s %7d %7d %7d %9.2f%% %9.2f%% %11.2f%% %9.2f%%",
+                    r.seed().key(),
+                    clipName(r.seed().name(), 18),
                     r.picked(),
                     r.banned(),
                     r.won(),
@@ -421,10 +419,10 @@ final class AnalyticsCollector {
         return String.format(Locale.US, "%.2f%%", v * 100.0);
     }
 
-    record MatchEvent(int seq, String side, String eventType, int seedType) {
+    record MatchEvent(int seq, String side, String eventType, Card card) {
     }
 
-    record CardUsage(String side, int seedType, int useCount) {
+    record CardUsage(String side, Card card, int useCount) {
     }
 
     static final class SettlementMeta {
@@ -433,6 +431,7 @@ final class AnalyticsCollector {
         boolean shuffleMode;
         String gameMode = "NORMAL";
         long netplayVersion;
+        boolean nativeCardIds;
         boolean addonExtraPackets;
         boolean addonExtraSeeds;
         boolean addonBanMode;
@@ -452,6 +451,6 @@ final class AnalyticsCollector {
         private final AtomicLong won = new AtomicLong();
     }
 
-    private record CardRow(int seed, long picked, long banned, long won) {
+    private record CardRow(Card seed, long picked, long banned, long won) {
     }
 }

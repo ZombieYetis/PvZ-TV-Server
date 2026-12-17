@@ -89,7 +89,7 @@ public class DashboardStaticResourcesTest {
     @Test
     public void originalAssetsAreServedWithCorrectTypesAndUnknownPathsAreRejected() throws Exception {
         for (String path : new String[]{"/site/ui/almanac-book.webp", "/assets/site/ui/home-background.webp",
-                "/assets/cards/SEED_PACKET_00.webp"}) {
+                "/assets/cards/SEED_PACKET_PLANT_0.webp"}) {
             HttpURLConnection image = request(path, "gzip", null);
             assertEquals(path, 200, image.getResponseCode());
             assertEquals("image/webp", image.getHeaderField("Content-Type"));

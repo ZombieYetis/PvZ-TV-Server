@@ -7,13 +7,45 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
-import java.util.Map;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 
 final class SeedTypeNames {
     static final int ZOMBIE_SEED_START = 61;
-    static final int CUSTOM_PLANT_SEED_START = 200;
+    private static final int LEGACY_EXTENDED_PLANT_START = 200;
+    private static final int EXTENDED_PLANT_START = 48;
+    private static final int EXTENDED_PLANT_END = 61;
+    private static final int FIXED_GRAVESTONE_SEED = 0x1000;
+    private static final int FIXED_MOUND_SEED = 0x1001;
+    static final int GRAVESTONE_CARD_ID = 0;
+    static final int MOUND_CARD_ID = 1;
+    static final int LEGACY_GRAVESTONE_SEED = 61;
+    static final int LEGACY_MOUND_SEED = 91;
+    private static final int LEGACY_ZOMBIE_SHUFFLE_SEED = 113;
+
+    private static final int ZOMBIE_CARD_FLAG = 0x20000000;
+    private static final int MIND_CONTROLLED_CARD_FLAG = 0x40000000;
+    private static final int ZOMBIE_CARD_FLAGS = ZOMBIE_CARD_FLAG | MIND_CONTROLLED_CARD_FLAG;
+    private static final int ZOMBIE_CARD_FLAG_16 = 0x2000;
+    private static final int MIND_CONTROLLED_CARD_FLAG_16 = 0x4000;
+    private static final int ZOMBIE_CARD_FLAGS_16 = ZOMBIE_CARD_FLAG_16 | MIND_CONTROLLED_CARD_FLAG_16;
+    // Indexed by native ZombieType. Zero means no corresponding TV chooser card.
+    private static final int[] TV_CARD_BY_ZOMBIE_TYPE = {
+            62, 67, 64, 65, 66, 68, 69, 70, 71, 0,   // 0..9
+            0, 82, 72, 81, 83, 73, 85, 74, 75, 80,   // 10..19
+            76, 77, 78, 79, 84, 110, 63, 86, 109, 87, // 20..29
+            88, 89, 90, 111, 92, 93, 94, 0, 95, 96,  // 30..39
+            97, 98, 0, 0, 99, 0, 100, 0, 101, 108,  // 40..49
+            102, 103, 104, 105, 106, 0               // 50..55
+    };
+    private static final Map<Integer, String> NON_CHOOSER_NAMES = Map.ofEntries(
+            Map.entry(108, "SUPER_NOVA_GARGANTUAR"), Map.entry(109, "WALLNUT_HEAD_ZOMBIE"),
+            Map.entry(110, "DR_ZOMBOSS"), Map.entry(111, "REDEYE_GARGANTUAR_ZOMBIE"),
+            Map.entry(ZOMBIE_CARD_FLAG | 9, "BACKUP_DANCER"), Map.entry(ZOMBIE_CARD_FLAG | 10, "DUCKY_TUBE_ZOMBIE"),
+            Map.entry(ZOMBIE_CARD_FLAG | 37, "BACKUP_JACKSON"), Map.entry(ZOMBIE_CARD_FLAG | 42, "ZOMBLOB_MIDDLE"),
+            Map.entry(ZOMBIE_CARD_FLAG | 43, "ZOMBLOB_SMALL"), Map.entry(ZOMBIE_CARD_FLAG | 45, "GIGA_IMP"),
+            Map.entry(ZOMBIE_CARD_FLAG | 47, "DOG"), Map.entry(ZOMBIE_CARD_FLAG | 55, "PIGEON"));
 
     private static final Map<Integer, String> KEYS = new HashMap<>();
     private static final Map<String, String> ZH = new HashMap<>();
@@ -137,6 +169,8 @@ final class SeedTypeNames {
         put(209, "ENDURIAN");
         put(210, "RED_STINGER");
         put(211, "LIGHTNING_REED");
+        put(212, "CHILI_BEAN");
+        put(213, "SNAPDRAGON");
         // Stop before EXTENDED_NUM_SEEDS_IN_CHOOSER; hidden plants are excluded.
 
         loadLocalizedResource("/LawnStrings.txt");
@@ -155,7 +189,7 @@ final class SeedTypeNames {
 
     static String nameOf(int seedType) {
         String key = KEYS.get(seedType);
-        return key == null ? "UnknownSeed" : key;
+        return key != null ? key : NON_CHOOSER_NAMES.getOrDefault(seedType, "UnknownSeed");
     }
 
     static String zhNameOf(int seedType) {
@@ -165,16 +199,133 @@ final class SeedTypeNames {
     }
 
     static boolean isPlantSeed(int seedType) {
-        return seedType >= 0
-                && (seedType < ZOMBIE_SEED_START || seedType >= CUSTOM_PLANT_SEED_START);
+        return seedType >= 0 && seedType < 255 && !isZombieSeed(seedType);
     }
 
     static boolean isZombieSeed(int seedType) {
-        return seedType >= ZOMBIE_SEED_START && seedType < CUSTOM_PLANT_SEED_START;
+        return (seedType >= ZOMBIE_SEED_START && seedType < LEGACY_EXTENDED_PLANT_START)
+                || (seedType >= ZOMBIE_CARD_FLAG && seedType < ZOMBIE_CARD_FLAG + TV_CARD_BY_ZOMBIE_TYPE.length);
     }
 
-    static Set<Integer> knownSeedTypes() {
-        return new java.util.TreeSet<>(KEYS.keySet());
+    enum Category { PLANT, ZOMBIE, SPECIAL }
+
+    record Card(Category category, int id) implements Comparable<Card> {
+        @Override public int compareTo(Card other) {
+            int c = category.compareTo(other.category);
+            return c != 0 ? c : Integer.compare(id, other.id);
+        }
+
+        String side() {
+            return switch (category) {
+                case PLANT -> "PLANT";
+                case ZOMBIE -> "ZOMBIE";
+                case SPECIAL -> id == GRAVESTONE_CARD_ID || id == MOUND_CARD_ID ? "ZOMBIE" : "PLANT";
+            };
+        }
+
+        // The bundled name catalog still uses TV IDs.
+        int catalogId() {
+            if (category == Category.PLANT && id >= EXTENDED_PLANT_START && id <= EXTENDED_PLANT_END)
+                return LEGACY_EXTENDED_PLANT_START + id - EXTENDED_PLANT_START;
+            if (category == Category.SPECIAL) {
+                if (id == GRAVESTONE_CARD_ID) return LEGACY_GRAVESTONE_SEED;
+                if (id == MOUND_CARD_ID) return LEGACY_MOUND_SEED;
+            }
+            if (category != Category.ZOMBIE) return id;
+            int legacy = TV_CARD_BY_ZOMBIE_TYPE[id];
+            return legacy == 0 ? ZOMBIE_CARD_FLAG | id : legacy;
+        }
+
+        String key() { return category.name() + ":" + id; }
+        String name() { return nameOf(catalogId()); }
+        String zhName() { return zhNameOf(catalogId()); }
+    }
+
+    static Card parseCardKey(String key) {
+        int i = key.indexOf(':');
+        return new Card(Category.valueOf(key.substring(0, i)), Integer.parseInt(key.substring(i + 1)));
+    }
+
+    static boolean isLegacyExtendedPlant(int id) {
+        return id >= LEGACY_EXTENDED_PLANT_START && id <= LEGACY_EXTENDED_PLANT_START + EXTENDED_PLANT_END - EXTENDED_PLANT_START;
+    }
+
+    // Old TV uploads and pre-migration database rows use the catalog IDs.
+    static Card legacyCard(int id) {
+        if (id == LEGACY_GRAVESTONE_SEED) return new Card(Category.SPECIAL, GRAVESTONE_CARD_ID);
+        if (id == LEGACY_MOUND_SEED) return new Card(Category.SPECIAL, MOUND_CARD_ID);
+        if (id == LEGACY_ZOMBIE_SHUFFLE_SEED) return null;
+        for (int type = 0; id > 0 && type < TV_CARD_BY_ZOMBIE_TYPE.length; type++) {
+            if (TV_CARD_BY_ZOMBIE_TYPE[type] == id) return zombieCard(type);
+        }
+        Card tagged = taggedZombie(id, ZOMBIE_CARD_FLAG, MIND_CONTROLLED_CARD_FLAG);
+        if (tagged != null) return tagged;
+        if (isLegacyExtendedPlant(id))
+            return new Card(Category.PLANT, EXTENDED_PLANT_START + id - LEGACY_EXTENDED_PLANT_START);
+        return new Card(id >= 0 && id < EXTENDED_PLANT_START ? Category.PLANT : Category.SPECIAL, id);
+    }
+
+    static Card settlementCard(int id, boolean nativeIds, long version) {
+        if (id < 0) return null;
+        if (usesShortCardIds(version)) {
+            if ((id & ZOMBIE_CARD_FLAGS_16) != 0) return taggedZombie(id, ZOMBIE_CARD_FLAG_16, MIND_CONTROLLED_CARD_FLAG_16);
+        } else if ((id & ZOMBIE_CARD_FLAGS) != 0) {
+            return taggedZombie(id, ZOMBIE_CARD_FLAG, MIND_CONTROLLED_CARD_FLAG);
+        }
+        if (!nativeIds) return id < 255 ? legacyCard(id) : null;
+
+        int addedPlants = version == 3230 ? 1 : version >= 3231 ? 2 : 0;
+        if (id < 60 + addedPlants) return new Card(Category.PLANT, id);
+
+        if (version >= 3235) {
+            if (id == FIXED_GRAVESTONE_SEED) return new Card(Category.SPECIAL, GRAVESTONE_CARD_ID);
+            if (id == FIXED_MOUND_SEED) return new Card(Category.SPECIAL, MOUND_CARD_ID);
+            // Current clients never upload the unstable enum values after NUM_SEED_TYPES.
+            return null;
+        }
+
+        // Special cards retain their separate statistical identity.
+        int legacy = switch (id - addedPlants) {
+            case 62, 63, 64, 65, 67, 68, 69, 70, 71, 72 -> id - addedPlants - 12;
+            case 73 -> LEGACY_GRAVESTONE_SEED;
+            case 74 -> LEGACY_MOUND_SEED;
+            default -> -1;
+        };
+        return legacy >= 0 ? legacyCard(legacy) : null;
+    }
+
+    static Card settlementZombieUsage(int id, boolean nativeIds, long version) {
+        if (id < 0) return null;
+        if (usesShortCardIds(version) || (id & ZOMBIE_CARD_FLAGS) != 0) return settlementCard(id, nativeIds, version);
+        if (nativeIds) {
+            Card special = settlementCard(id, true, version);
+            if (special != null && special.category() == Category.SPECIAL && "ZOMBIE".equals(special.side())) return special;
+            return zombieCard(id);
+        }
+        if (id >= ZOMBIE_SEED_START && id < LEGACY_EXTENDED_PLANT_START) return settlementCard(id, false, version);
+        // The touch client left 34 and 35 reserved for the original enum sentinels.
+        if (id == 34 || id == 35) return null;
+        return zombieCard(id >= 36 ? id - 2 : id);
+    }
+
+    private static boolean usesShortCardIds(long version) {
+        return version >= 3233;
+    }
+
+    private static Card taggedZombie(int id, int zombieFlag, int controlledFlag) {
+        int mask = zombieFlag | controlledFlag;
+        int tag = id & mask;
+        return tag == zombieFlag || tag == controlledFlag ? zombieCard(id & ~mask) : null;
+    }
+
+    private static Card zombieCard(int type) {
+        return type >= 0 && type < TV_CARD_BY_ZOMBIE_TYPE.length ? new Card(Category.ZOMBIE, type) : null;
+    }
+
+    static Set<Card> knownCards() {
+        Set<Card> cards = new java.util.TreeSet<>();
+        for (int id : KEYS.keySet()) cards.add(legacyCard(id));
+        return cards;
     }
 
     private static void put(int id, String key) {

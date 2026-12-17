@@ -9,7 +9,7 @@
     mode: normalizeMode(localStorage.getItem("pvz_mode")),
     theme: localStorage.getItem("pvz_theme") || "light",
     version: "all",
-    names: new Map(),
+    cards: new Map(),
     decks: [],
     activeDeck: "",
     request: 0
@@ -26,17 +26,8 @@
     const date = new Date(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
     return Number.isNaN(date.valueOf()) ? value : date.toLocaleString(state.lang === "zh" ? "zh-CN" : "en-US", { hour12: false });
   };
-  const cardName = item => {
-    const name = state.names.get(Number(item.seed_type));
-    return name ? (state.lang === "zh" ? name.zh || name.en : name.en || name.zh) : (state.lang === "zh" ? item.seed_zh || item.seed_en || "未知卡牌" : item.seed_en || item.seed_zh || "Unknown seed");
-  };
-  const cardImagePath = seedType => {
-    const id = Number(seedType);
-    const file = id === 91
-      ? `SEED_PACKET_91_MOUND_LEVEL_0.PNG`
-      : `SEED_PACKET_${String(id).padStart(2, "0")}.PNG`;
-    return `/assets/cards/${file}`;
-  };
+  const cardKey = item => `${item.card_category}:${item.card_id}`;
+  const cardName = (zh, en) => state.lang === "zh" ? zh || en || "未知卡牌" : en || zh || "Unknown seed";
 
   function labels() {
     const words = t();
@@ -102,11 +93,11 @@
     }
     content.classList.remove("is-empty");
     chart.hidden = false;
-    const producerId = state.side === "ZOMBIE" ? 61 : ["NIGHT", "FOG"].includes(state.mode) ? 9 : 1;
+    const producer = state.side === "ZOMBIE" ? "SPECIAL:0" : ["NIGHT", "FOG"].includes(state.mode) ? "PLANT:9" : "PLANT:1";
     decks.forEach((deck, index) => {
       const row = document.createElement("li");
       row.className = "deck-row";
-      row.dataset.deckId = deck.deck_ids;
+      row.dataset.deckId = deck.card_keys;
       row.tabIndex = 0;
       const name = document.createElement("span");
       name.className = "deck-core-name";
@@ -114,8 +105,9 @@
       rank.className = "deck-rank";
       rank.textContent = String(index + 1).padStart(2, "0");
       const core = state.lang === "zh" ? deck.core_zh : deck.core_en;
-      const ids = (deck.deck_ids || "").split("|").filter(id => id && Number(id) !== producerId);
-      const names = ids.map(id => cardName({ seed_type: id }));
+      const keys = (deck.card_keys || "").split("|").filter(key => key && key !== producer);
+      const entries = keys.map(key => state.cards.get(key));
+      const names = entries.map(card => cardName(card?.zh, card?.en));
       const fallback = names.slice(0, 2).join(" + ");
       name.append(rank, document.createTextNode(core || fallback || t().noData));
       name.title = core || fallback || t().noData;
@@ -127,12 +119,19 @@
       heading.append(name, meta);
       const cards = document.createElement("span");
       cards.className = "deck-cards";
-      cards.hidden = ids.length === 0;
-      cards.style.setProperty("--deck-card-count", Math.max(1, ids.length));
-      ids.forEach((id, cardIndex) => {
+      cards.hidden = entries.length === 0;
+      cards.style.setProperty("--deck-card-count", Math.max(1, entries.length));
+      entries.forEach((card, cardIndex) => {
+        if (!card?.image_url) {
+          const label = document.createElement("span");
+          label.className = "deck-card deck-card-name";
+          label.textContent = names[cardIndex];
+          cards.append(label);
+          return;
+        }
         const image = document.createElement("img");
         image.className = "deck-card";
-        image.src = cardImagePath(id);
+        image.src = card.image_url;
         image.alt = names[cardIndex];
         image.title = names[cardIndex];
         image.width = 48;
@@ -145,9 +144,9 @@
       marker.className = "deck-marker";
       marker.style.background = palette[index];
       row.append(marker, heading, cards);
-      row.addEventListener("mouseenter", () => highlightDeck(deck.deck_ids));
+      row.addEventListener("mouseenter", () => highlightDeck(deck.card_keys));
       row.addEventListener("mouseleave", () => highlightDeck(""));
-      row.addEventListener("focus", () => highlightDeck(deck.deck_ids));
+      row.addEventListener("focus", () => highlightDeck(deck.card_keys));
       row.addEventListener("blur", () => highlightDeck(""));
       list.append(row);
     });
@@ -178,25 +177,30 @@
     $("#cardsEmpty").hidden = items.length > 0;
     for (const item of items) {
       const row = document.createElement("tr");
-      const values = [cardName(item), Number(item.picked || 0).toLocaleString(), ...(banned ? [Number(item.banned || 0).toLocaleString()] : []), Number(item.won || 0).toLocaleString(), percent(item.win_rate), percent(item.pick_rate), ...(banned ? [percent(item.ban_rate)] : [])];
+      const details = state.cards.get(cardKey(item));
+      const values = [cardName(details?.zh || item.seed_zh, details?.en || item.seed_en), Number(item.picked || 0).toLocaleString(), ...(banned ? [Number(item.banned || 0).toLocaleString()] : []), Number(item.won || 0).toLocaleString(), percent(item.win_rate), percent(item.pick_rate), ...(banned ? [percent(item.ban_rate)] : [])];
       values.forEach((value, index) => {
         const cell = document.createElement("td");
         if (index === 0) {
           cell.className = "seed-name";
           const name = document.createElement("span");
           name.textContent = value;
-          const image = document.createElement("img");
-          image.className = "seed-thumb";
-          image.src = cardImagePath(item.seed_type);
-          image.alt = `${value}卡图`;
-          image.width = 34;
-          image.height = 48;
-          image.loading = "lazy";
-          image.decoding = "async";
-          image.addEventListener("error", () => image.hidden = true, { once: true });
           const content = document.createElement("span");
           content.className = "seed-cell";
-          content.append(image, name);
+          const imageUrl = item.image_url || details?.image_url;
+          if (imageUrl) {
+            const image = document.createElement("img");
+            image.className = "seed-thumb";
+            image.src = imageUrl;
+            image.alt = "";
+            image.width = 34;
+            image.height = 48;
+            image.loading = "lazy";
+            image.decoding = "async";
+            image.addEventListener("error", () => image.hidden = true, { once: true });
+            content.append(image);
+          }
+          content.append(name);
           cell.append(content);
         } else {
           cell.textContent = value;
@@ -308,7 +312,7 @@
       ctx.arc(size / 2, size / 2, size * .46, start, end);
       ctx.arc(size / 2, size / 2, size * .28, end, start, true);
       ctx.closePath();
-      ctx.globalAlpha = !state.activeDeck || state.activeDeck === deck.deck_ids ? 1 : .25;
+      ctx.globalAlpha = !state.activeDeck || state.activeDeck === deck.card_keys ? 1 : .25;
       ctx.fillStyle = palette[index];
       ctx.fill();
       start = end;
@@ -344,7 +348,7 @@
   applyTheme();
   labels();
   json("/api/seed-names").then(payload => {
-    for (const item of payload.items || []) state.names.set(Number(item.seed_type), item);
+    for (const item of payload.items || []) state.cards.set(cardKey(item), item);
     return refresh();
   }).catch(refresh);
   if (window.EventSource) {

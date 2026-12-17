@@ -18,6 +18,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import org.marshive.SeedTypeNames.Card;
+import org.marshive.SeedTypeNames.Category;
 import java.util.List;
 import java.util.Locale;
 import java.util.HexFormat;
@@ -32,7 +34,6 @@ final class DashboardServer {
     private static final String DB_URL = "jdbc:sqlite:data/pvz_metrics.db";
     private static final String ALMANAC_RESOURCE = "/almanac/index.html";
     private static final int SUNFLOWER_SEED = 1;
-    private static final int GRAVESTONE_SEED = 61;
     private static final Map<String, CachedResource> RESOURCES = new ConcurrentHashMap<>();
     private static final List<String> SITE_IMAGES = List.of("data-scene.webp", "atlas-scene.webp", "download-crate.webp",
             "home-background.webp", "plant-background.webp", "zombie-background.webp", "almanac-book.webp",
@@ -161,7 +162,7 @@ final class DashboardServer {
             }
             String path = exchange.getRequestURI().getPath();
             String name = path.startsWith("/assets/cards/") ? path.substring("/assets/cards/".length()) : "";
-            if (!name.matches("SEED_PACKET_[0-9]{2,3}(?:_MOUND_LEVEL_[0-4])?\\.(?:PNG|webp)")) {
+            if (!name.matches("SEED_PACKET_(?:(?:PLANT|ZOMBIE)_[0-9]{1,3}|GRAVESTONE|MOUND_LEVEL_[0-4])\\.(?:PNG|webp)")) {
                 writeText(exchange, 404, "Not Found", "text/plain; charset=utf-8");
                 return;
             }
@@ -306,14 +307,13 @@ final class DashboardServer {
             StringBuilder sb = new StringBuilder();
             sb.append("{\"items\":[");
             boolean first = true;
-            for (int seed : SeedTypeNames.knownSeedTypes()) {
-                String en = SeedTypeNames.nameOf(seed);
-                if ("UnknownSeed".equals(en)) continue;
+            for (Card card : SeedTypeNames.knownCards()) {
                 if (!first) sb.append(',');
                 first = false;
-                sb.append("{\"seed_type\":").append(seed)
-                        .append(",\"en\":\"").append(jsonEscape(en)).append("\"")
-                        .append(",\"zh\":\"").append(jsonEscape(SeedTypeNames.zhNameOf(seed))).append("\"}");
+                appendCardIdentity(sb.append('{'), card)
+                        .append(",\"en\":\"").append(jsonEscape(card.name())).append("\"")
+                        .append(",\"zh\":\"").append(jsonEscape(card.zhName())).append('"');
+                appendCardImage(sb, card).append('}');
             }
             sb.append("]}");
             writeText(exchange, 200, sb.toString(), "application/json; charset=utf-8");
@@ -416,7 +416,7 @@ final class DashboardServer {
                     if (!first) sb.append(',');
                     first = false;
                     sb.append("{\"side\":\"").append(jsonEscape(rs.getString("side"))).append("\",")
-                            .append("\"deck_ids\":\"").append(jsonEscape(deckIds)).append("\",")
+                            .append("\"card_keys\":\"").append(jsonEscape(deckIds)).append("\",")
                             .append("\"core_zh\":\"").append(jsonEscape(coreZh)).append("\",")
                             .append("\"core_en\":\"").append(jsonEscape(coreEn)).append("\",")
                             .append("\"plays\":").append(rs.getInt("plays")).append(',')
@@ -432,15 +432,7 @@ final class DashboardServer {
     }
 
     private static CoreNames coreNameFromUsage(Connection conn, String side, String deckIds, String extraPacket, String banMode, String modeFilter, long version) {
-        boolean zombie = "ZOMBIE".equals(side);
-        List<Integer> deckSeedIds = parseDeckIds(deckIds);
-        List<Integer> candidates = new ArrayList<>();
-        for (int id : deckSeedIds) {
-            if (zombie && !SeedTypeNames.isZombieSeed(id)) continue;
-            if (!zombie && !SeedTypeNames.isPlantSeed(id)) continue;
-            if (id == SUNFLOWER_SEED || id == GRAVESTONE_SEED) continue;
-            candidates.add(id);
-        }
+        List<Card> candidates = deckCoreCandidates(deckIds, side);
         if (candidates.isEmpty())
             return new CoreNames(coreNameForSide(deckIds, true, side), coreNameForSide(deckIds, false, side));
         final String sql =
@@ -450,13 +442,13 @@ final class DashboardServer {
                         "  WHERE d.side=? AND r.extra_packet=? AND r.game_mode='NORMAL' AND r.ban_mode=? AND r.bg=? AND d.deck_ids=?" +
                         versionCondition(version) +
                         "), agg AS (" +
-                        "  SELECT u.seed_type, SUM(u.use_count) AS total_use " +
+                        "  SELECT u.card_category, u.card_id, SUM(u.use_count) AS total_use " +
                         "  FROM match_card_usage u JOIN decks d ON d.match_id=u.match_id AND d.side=u.side " +
-                        "  WHERE d.side=? AND d.deck_ids=? AND u.side=? AND u.use_count>0 AND u.seed_type NOT IN (?,?) " +
-                        "  GROUP BY u.seed_type" +
+                        "  WHERE d.side=? AND d.deck_ids=? AND u.side=? AND u.use_count>0 " +
+                        "  GROUP BY u.card_category, u.card_id" +
                         ")" +
-                        "SELECT seed_type FROM agg ORDER BY total_use DESC, seed_type ASC LIMIT 2";
-        List<Integer> picked = new ArrayList<>();
+                        "SELECT card_category, card_id FROM agg ORDER BY total_use DESC, card_category, card_id";
+        List<Card> picked = new ArrayList<>();
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, side);
             ps.setString(2, extraPacket);
@@ -468,14 +460,11 @@ final class DashboardServer {
             ps.setString(next++, side);
             ps.setString(next++, deckIds);
             ps.setString(next++, side);
-            ps.setInt(next++, SUNFLOWER_SEED);
-            ps.setInt(next, GRAVESTONE_SEED);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    int seed = rs.getInt("seed_type");
-                    if (candidates.contains(seed)) {
-                        picked.add(seed);
-                    }
+                    Card card = readCard(rs);
+                    if (candidates.contains(card)) picked.add(card);
+                    if (picked.size() == 2) break;
                 }
             }
         } catch (SQLException ignored) {
@@ -483,53 +472,46 @@ final class DashboardServer {
         if (picked.isEmpty()) {
             picked.addAll(candidates);
         } else if (picked.size() < 2) {
-            for (int id : candidates) {
+            for (Card id : candidates) {
                 if (!picked.contains(id)) {
                     picked.add(id);
                 }
                 if (picked.size() >= 2) break;
             }
         }
-        String aZh = SeedTypeNames.zhNameOf(picked.get(0));
-        String aEn = SeedTypeNames.nameOf(picked.get(0));
+        String aZh = picked.get(0).zhName();
+        String aEn = picked.get(0).name();
         if (picked.size() == 1) return new CoreNames(aZh, aEn);
-        String bZh = SeedTypeNames.zhNameOf(picked.get(1));
-        String bEn = SeedTypeNames.nameOf(picked.get(1));
+        String bZh = picked.get(1).zhName();
+        String bEn = picked.get(1).name();
         return new CoreNames(aZh + bZh, aEn + bEn);
     }
 
     private static String queryCardStatsJson(String side, String extraPacket, String banMode, String modeFilter, long version) {
         final String sql =
                 "WITH scoped AS (" +
-                        "  SELECT e.match_id, e.seed_type, " +
-                        "         CASE WHEN e.seed_type >= " + SeedTypeNames.ZOMBIE_SEED_START +
-                        "                   AND e.seed_type < " + SeedTypeNames.CUSTOM_PLANT_SEED_START +
-                        "              THEN 'ZOMBIE' ELSE 'PLANT' END AS side, " +
-                        "         e.event_type, r.winner " +
+                        "  SELECT e.match_id, e.card_category, e.card_id, e.side, e.event_type, r.winner " +
                         "  FROM match_card_events e JOIN match_results r ON r.id=e.match_id " +
-                        "  WHERE ((?='ZOMBIE' AND e.seed_type >= " + SeedTypeNames.ZOMBIE_SEED_START +
-                        "                         AND e.seed_type < " + SeedTypeNames.CUSTOM_PLANT_SEED_START + ") " +
-                        "      OR (?='PLANT' AND (e.seed_type < " + SeedTypeNames.ZOMBIE_SEED_START +
-                        "                         OR e.seed_type >= " + SeedTypeNames.CUSTOM_PLANT_SEED_START + "))) " +
+                        "  WHERE e.side=? " +
                         "    AND r.extra_packet=? " +
                         "    AND r.game_mode='NORMAL' " +
                         "    AND r.ban_mode=? " +
                         "    AND r.bg=? " +
                         versionCondition(version) +
                         "), per_match AS (" +
-                        "  SELECT DISTINCT match_id, seed_type, side, event_type, winner FROM scoped " +
+                        "  SELECT DISTINCT match_id, card_category, card_id, side, event_type, winner FROM scoped " +
                         "), totals AS (" +
                         "  SELECT " +
                         "    COUNT(DISTINCT match_id) AS total_matches " +
                         "  FROM per_match" +
                         "), agg AS (" +
-                        "  SELECT seed_type, " +
+                        "  SELECT card_category, card_id, " +
                         "    COUNT(DISTINCT CASE WHEN event_type='PICK' THEN match_id END) AS picked, " +
                         "    COUNT(DISTINCT CASE WHEN event_type='BAN' THEN match_id END) AS banned, " +
                         "    COUNT(DISTINCT CASE WHEN event_type='PICK' AND ((side='PLANT' AND winner='PLANT') OR (side='ZOMBIE' AND winner='ZOMBIE')) THEN match_id END) AS won " +
-                        "  FROM per_match GROUP BY seed_type" +
+                        "  FROM per_match GROUP BY card_category, card_id" +
                         "), calc AS (" +
-                        "  SELECT a.seed_type, a.picked, a.banned, a.won, " +
+                        "  SELECT a.card_category, a.card_id, a.picked, a.banned, a.won, " +
                         "         CASE WHEN a.picked>0 THEN 1.0*a.won/a.picked ELSE 0 END AS win_rate, " +
                         "         CASE WHEN t.total_matches>0 THEN 1.0*a.picked/t.total_matches ELSE 0 END AS pick_rate, " +
                         "         CASE WHEN t.total_matches>0 THEN 1.0*a.banned/t.total_matches ELSE 0 END AS ban_rate, " +
@@ -537,8 +519,8 @@ final class DashboardServer {
                         "  FROM agg a CROSS JOIN totals t " +
                         "  WHERE (a.picked+a.banned+a.won)>0" +
                         ")" +
-                        "SELECT seed_type, picked, banned, won, win_rate, pick_rate, ban_rate, target_rate " +
-                        "FROM calc ORDER BY win_rate DESC, pick_rate DESC, ban_rate DESC, target_rate DESC, seed_type LIMIT 4096";
+                        "SELECT card_category, card_id, picked, banned, won, win_rate, pick_rate, ban_rate, target_rate " +
+                        "FROM calc ORDER BY win_rate DESC, pick_rate DESC, ban_rate DESC, target_rate DESC, card_category, card_id LIMIT 4096";
 
         StringBuilder sb = new StringBuilder();
         sb.append("{\"items\":[");
@@ -546,18 +528,17 @@ final class DashboardServer {
         try (Connection conn = DriverManager.getConnection(DB_URL);
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, side);
-            ps.setString(2, side);
-            ps.setString(3, extraPacket);
-            ps.setString(4, banMode);
-            ps.setString(5, modeFilter);
-            if (version > 0) ps.setLong(6, version);
+            ps.setString(2, extraPacket);
+            ps.setString(3, banMode);
+            ps.setString(4, modeFilter);
+            if (version > 0) ps.setLong(5, version);
 
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     if (!first) sb.append(',');
                     first = false;
-                    int seed = rs.getInt("seed_type");
-                    sb.append("{\"seed_type\":").append(seed).append(',')
+                    Card card = readCard(rs);
+                    appendCardIdentity(sb.append('{'), card).append(',')
                             .append("\"picked\":").append(rs.getInt("picked")).append(',')
                             .append("\"banned\":").append(rs.getInt("banned")).append(',')
                             .append("\"won\":").append(rs.getInt("won")).append(',')
@@ -565,8 +546,9 @@ final class DashboardServer {
                             .append("\"pick_rate\":").append(formatNum(rs.getDouble("pick_rate"))).append(',')
                             .append("\"ban_rate\":").append(formatNum(rs.getDouble("ban_rate"))).append(',')
                             .append("\"target_rate\":").append(formatNum(rs.getDouble("target_rate"))).append(',')
-                            .append("\"seed_en\":\"").append(jsonEscape(SeedTypeNames.nameOf(seed))).append("\",")
-                            .append("\"seed_zh\":\"").append(jsonEscape(SeedTypeNames.zhNameOf(seed))).append("\"}");
+                            .append("\"seed_en\":\"").append(jsonEscape(card.name())).append("\",")
+                            .append("\"seed_zh\":\"").append(jsonEscape(card.zhName())).append('"');
+                    appendCardImage(sb, card).append('}');
                 }
             }
         } catch (Exception e) {
@@ -603,38 +585,51 @@ final class DashboardServer {
         return sb.toString();
     }
 
+    private static List<Card> deckCoreCandidates(String deckIds, String side) {
+        return parseDeckIds(deckIds).stream().filter(card -> side.equals(card.side())
+                && !(card.category() == Category.PLANT && card.id() == SUNFLOWER_SEED)
+                && !(card.category() == Category.SPECIAL && card.id() == SeedTypeNames.GRAVESTONE_CARD_ID)).toList();
+    }
+
     private static String coreNameForSide(String deckIds, boolean zh, String side) {
-        List<Integer> ids = parseDeckIds(deckIds);
-        List<Integer> nonProducer = new ArrayList<>();
-        boolean zombie = "ZOMBIE".equals(side);
-        for (int id : ids) {
-            if (zombie && !SeedTypeNames.isZombieSeed(id)) continue;
-            if (!zombie && !SeedTypeNames.isPlantSeed(id)) continue;
-            if (id == SUNFLOWER_SEED || id == GRAVESTONE_SEED) continue;
-            nonProducer.add(id);
-        }
-        if (nonProducer.isEmpty()) return zh ? "未知核心" : "UnknownCore";
-        String a = zh ? SeedTypeNames.zhNameOf(nonProducer.get(0)) : SeedTypeNames.nameOf(nonProducer.get(0));
-        if (nonProducer.size() == 1) return a;
-        String b = zh ? SeedTypeNames.zhNameOf(nonProducer.get(1)) : SeedTypeNames.nameOf(nonProducer.get(1));
-        return a + b;
+        List<Card> cards = deckCoreCandidates(deckIds, side);
+        if (cards.isEmpty()) return zh ? "未知核心" : "UnknownCore";
+        return cards.stream().limit(2).map(card -> zh ? card.zhName() : card.name())
+                .collect(java.util.stream.Collectors.joining());
     }
 
     private record CoreNames(String zh, String en) {
     }
 
-    private static List<Integer> parseDeckIds(String deckIds) {
-        List<Integer> ids = new ArrayList<>();
-        if (deckIds == null || deckIds.isEmpty()) return ids;
-        String[] parts = deckIds.split("\\|");
-        for (String p : parts) {
-            if (p == null || p.isEmpty()) continue;
-            try {
-                ids.add(Integer.parseInt(p));
-            } catch (NumberFormatException ignore) {
-            }
+    private static List<Card> parseDeckIds(String deckIds) {
+        if (deckIds == null || deckIds.isEmpty()) return List.of();
+        return java.util.Arrays.stream(deckIds.split("\\|")).map(SeedTypeNames::parseCardKey).toList();
+    }
+
+    private static Card readCard(ResultSet row) throws SQLException {
+        return new Card(Category.valueOf(row.getString("card_category")), row.getInt("card_id"));
+    }
+
+    private static StringBuilder appendCardIdentity(StringBuilder out, Card card) {
+        return out.append("\"card_category\":\"").append(card.category().name())
+                .append("\",\"card_id\":").append(card.id());
+    }
+
+    private static StringBuilder appendCardImage(StringBuilder out, Card card) {
+        String imageKey = switch (card.category()) {
+            case PLANT, ZOMBIE -> card.category() + "_" + card.id();
+            case SPECIAL -> switch (card.id()) {
+                case SeedTypeNames.GRAVESTONE_CARD_ID -> "GRAVESTONE";
+                case SeedTypeNames.MOUND_CARD_ID -> "MOUND_LEVEL_0";
+                default -> null;
+            };
+        };
+        if (imageKey == null) return out;
+        String image = "/assets/cards/SEED_PACKET_" + imageKey + ".PNG";
+        if (DashboardServer.class.getResource(image) != null) {
+            out.append(",\"image_url\":\"").append(image).append('"');
         }
-        return ids;
+        return out;
     }
 
     private static String buildHtml() {
@@ -707,17 +702,17 @@ final class DashboardServer {
                 "function applyBanColumns(){const on=(banMode==='true');['thBan','thBr'].forEach(id=>{const el=document.getElementById(id);if(el)el.style.display=on?'':'none';});}" +
                 "function renderVersions(){const sel=document.getElementById('versionSel');sel.innerHTML='';versions.forEach(v=>{const opt=document.createElement('option');opt.value=v;opt.textContent=i18n[lang].versionLabel+v;sel.appendChild(opt);});const all=document.createElement('option');all.value='all';all.textContent=i18n[lang].allVersions;sel.appendChild(all);sel.value=netplayVersion;}" +
                 "async function loadVersions(v){try{const r=await fetch('/api/versions',{cache:'no-store'});if(!r.ok)return;const j=await r.json();if(v!==reqVer||!Array.isArray(j.items))return;versions=j.items.map(String);if(netplayVersion!=='all'&&!versions.includes(netplayVersion))netplayVersion='all';renderVersions();}catch(_){}}" +
-                "async function loadNames(){const r=await fetch('/api/seed-names',{cache:'no-store'});const j=await r.json();names={};(j.items||[]).forEach(it=>names[it.seed_type]={en:it.en,zh:it.zh});}" +
+                "async function loadNames(){const r=await fetch('/api/seed-names',{cache:'no-store'});const j=await r.json();names={};(j.items||[]).forEach(it=>names[it.card_category+':'+it.card_id]={en:it.en,zh:it.zh});}" +
                 "function color(i,a){const c=[[33,150,243],[0,200,83],[255,171,64],[255,82,82],[171,71,188],[0,229,255],[124,255,178],[41,182,246],[92,107,192],[255,138,101],[255,112,67],[64,196,255],[105,240,174],[255,214,0],[176,190,197]];const v=c[i%c.length];return 'rgba('+v[0]+','+v[1]+','+v[2]+','+a+')'}" +
                 "function drawPie(){const cv=document.getElementById('pie');const ctx=cv.getContext('2d');ctx.clearRect(0,0,cv.width,cv.height);const pieTotal=decks.reduce((s,d)=>s+d.plays,0);const total=totalPlays>0?totalPlays:pieTotal;if(decksLoading){ctx.fillStyle='#6c7a90';ctx.font='16px Microsoft YaHei';ctx.fillText(i18n[lang].loading,150,210);return;}if(pieTotal<=0){ctx.fillStyle='#6c7a90';ctx.font='16px Microsoft YaHei';ctx.fillText(i18n[lang].noData,158,210);return;}let start=-Math.PI/2;const cx=210,cy=210,r=170;" +
-                "decks.forEach((d,i)=>{const ang=(d.plays/pieTotal)*Math.PI*2;const active=(hoverDeck===''||hoverDeck===d.deck_ids);ctx.beginPath();ctx.moveTo(cx,cy);ctx.arc(cx,cy,r,start,start+ang);ctx.closePath();ctx.fillStyle=color(i,active?0.9:0.22);ctx.fill();start+=ang;});" +
+                "decks.forEach((d,i)=>{const ang=(d.plays/pieTotal)*Math.PI*2;const active=(hoverDeck===''||hoverDeck===d.card_keys);ctx.beginPath();ctx.moveTo(cx,cy);ctx.arc(cx,cy,r,start,start+ang);ctx.closePath();ctx.fillStyle=color(i,active?0.9:0.22);ctx.fill();start+=ang;});" +
                 "ctx.beginPath();ctx.arc(cx,cy,84,0,Math.PI*2);ctx.fillStyle=document.body.classList.contains('dark')?'#070b12':'#fff';ctx.fill();ctx.fillStyle=document.body.classList.contains('dark')?'#ffffff':'#2d3a52';ctx.font='bold 18px Microsoft YaHei';ctx.textAlign='center';ctx.fillText(String(total),cx,204);ctx.font='12px Microsoft YaHei';ctx.fillStyle='#74839b';ctx.fillText(lang==='zh'?'对局总数':'Total',cx,224);}" +
-                "function renderDecks(){const box=document.getElementById('deckList');box.innerHTML='';if(decksLoading){box.innerHTML='<div class=\"deck-item\">'+i18n[lang].loading+'</div>';return;}if(!decks.length){box.innerHTML='<div class=\"deck-item\">'+i18n[lang].noData+'</div>';return;}decks.forEach((d,idx)=>{const div=document.createElement('div');div.className='deck-item'+(hoverDeck===d.deck_ids?' active':'');const ids=(d.deck_ids||'').split('|').filter(Boolean).map(x=>parseInt(x,10));const deckText=ids.map(id=>cardName(id,'','')).join(' | ');const core=lang==='zh'?(d.core_zh||'未知核心'):(d.core_en||'UnknownCore');div.innerHTML='<div class=\"deck-core\">#'+(idx+1)+' '+core+'</div><div class=\"deck-meta\">'+i18n[lang].plays+': '+d.plays+' | '+i18n[lang].rate+': '+pct(d.win_rate)+'</div><div class=\"deck-cards\">'+deckText+'</div>';div.addEventListener('mouseenter',()=>{hoverDeck=d.deck_ids;renderDecks();drawPie();});div.addEventListener('mouseleave',()=>{hoverDeck='';renderDecks();drawPie();});box.appendChild(div);});}" +
+                "function renderDecks(){const box=document.getElementById('deckList');box.innerHTML='';if(decksLoading){box.innerHTML='<div class=\"deck-item\">'+i18n[lang].loading+'</div>';return;}if(!decks.length){box.innerHTML='<div class=\"deck-item\">'+i18n[lang].noData+'</div>';return;}decks.forEach((d,idx)=>{const div=document.createElement('div');div.className='deck-item'+(hoverDeck===d.card_keys?' active':'');const ids=(d.card_keys||'').split('|').filter(Boolean);const deckText=ids.map(id=>cardName(id,'','')).join(' | ');const core=lang==='zh'?(d.core_zh||'未知核心'):(d.core_en||'UnknownCore');div.innerHTML='<div class=\"deck-core\">#'+(idx+1)+' '+core+'</div><div class=\"deck-meta\">'+i18n[lang].plays+': '+d.plays+' | '+i18n[lang].rate+': '+pct(d.win_rate)+'</div><div class=\"deck-cards\">'+deckText+'</div>';div.addEventListener('mouseenter',()=>{hoverDeck=d.card_keys;renderDecks();drawPie();});div.addEventListener('mouseleave',()=>{hoverDeck='';renderDecks();drawPie();});box.appendChild(div);});}" +
                 "function qs(){return 'side='+encodeURIComponent(side)+'&netplay_version='+encodeURIComponent(netplayVersion)+'&extra_packet='+encodeURIComponent(extraPacket)+'&ban_mode='+encodeURIComponent(banMode)+'&mode='+encodeURIComponent(mode)}" +
-                "async function loadDecks(v){let nextDecks=[];let nextTotal=0;try{const r=await fetch('/api/top-decks?'+qs(),{cache:'no-store'});const j=await r.json();nextDecks=j.items||[];nextTotal=(j.total_plays||0);}catch(_){}if(v!==reqVer)return;decks=nextDecks;totalPlays=nextTotal;decksLoading=false;if(hoverDeck && !decks.some(d=>d.deck_ids===hoverDeck))hoverDeck='';renderDecks();drawPie();}" +
+                "async function loadDecks(v){let nextDecks=[];let nextTotal=0;try{const r=await fetch('/api/top-decks?'+qs(),{cache:'no-store'});const j=await r.json();nextDecks=j.items||[];nextTotal=(j.total_plays||0);}catch(_){}if(v!==reqVer)return;decks=nextDecks;totalPlays=nextTotal;decksLoading=false;if(hoverDeck && !decks.some(d=>d.card_keys===hoverDeck))hoverDeck='';renderDecks();drawPie();}" +
                 "function renderCardsLoading(){const tb=document.querySelector('#cards tbody');if(!tb)return;const cols=(banMode==='true'?7:5);tb.innerHTML='<tr><td colspan=\"'+cols+'\">'+i18n[lang].loading+'</td></tr>';}" +
                 "function waitForPaint(){return new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));}" +
-                "async function loadCards(v){let items=[];try{const r=await fetch('/api/card-stats?'+qs(),{cache:'no-store'});const j=await r.json();items=j.items||[];}catch(_){}if(v!==reqVer)return;const tb=document.querySelector('#cards tbody');tb.innerHTML='';const on=(banMode==='true');items.forEach(it=>{const tr=document.createElement('tr');tr.innerHTML=on?('<td>'+cardName(it.seed_type,it.seed_en,it.seed_zh)+'</td><td>'+it.picked+'</td><td>'+it.banned+'</td><td>'+it.won+'</td><td>'+pct(it.win_rate)+'</td><td>'+pct(it.pick_rate)+'</td><td>'+pct(it.ban_rate)+'</td>'):('<td>'+cardName(it.seed_type,it.seed_en,it.seed_zh)+'</td><td>'+it.picked+'</td><td>'+it.won+'</td><td>'+pct(it.win_rate)+'</td><td>'+pct(it.pick_rate)+'</td>');tb.appendChild(tr);});}" +
+                "async function loadCards(v){let items=[];try{const r=await fetch('/api/card-stats?'+qs(),{cache:'no-store'});const j=await r.json();items=j.items||[];}catch(_){}if(v!==reqVer)return;const tb=document.querySelector('#cards tbody');tb.innerHTML='';const on=(banMode==='true');items.forEach(it=>{const tr=document.createElement('tr');tr.innerHTML=on?('<td>'+cardName(it.card_category+':'+it.card_id,it.seed_en,it.seed_zh)+'</td><td>'+it.picked+'</td><td>'+it.banned+'</td><td>'+it.won+'</td><td>'+pct(it.win_rate)+'</td><td>'+pct(it.pick_rate)+'</td><td>'+pct(it.ban_rate)+'</td>'):('<td>'+cardName(it.card_category+':'+it.card_id,it.seed_en,it.seed_zh)+'</td><td>'+it.picked+'</td><td>'+it.won+'</td><td>'+pct(it.win_rate)+'</td><td>'+pct(it.pick_rate)+'</td>');tb.appendChild(tr);});}" +
                 "async function loadRecent(v){let items=[];try{const r=await fetch('/api/recent-matches?netplay_version='+encodeURIComponent(netplayVersion),{cache:'no-store'});const j=await r.json();items=j.items||[];}catch(_){}if(v!==reqVer)return;const tb=document.querySelector('#recent tbody');tb.innerHTML='';(items||[]).forEach(it=>{const tr=document.createElement('tr');const p=it.plant_name&&it.plant_name.length?it.plant_name:'-';const z=it.zombie_name&&it.zombie_name.length?it.zombie_name:'-';tr.innerHTML='<td>'+fmtTime(it.finished_at)+'</td><td>'+p+'</td><td>'+z+'</td><td>'+winnerText(it.winner)+'</td><td>'+it.duration+'</td>';tb.appendChild(tr);});}" +
                 "async function tick(){const v=++reqVer;await loadVersions(v);if(v!==reqVer)return;await Promise.allSettled([loadDecks(v),loadCards(v),loadRecent(v)]);}" +
                 "function scheduleAutoRefresh(){const now=Date.now();if(now>=nextAutoRefreshAt){nextAutoRefreshAt=now+MIN_AUTO_REFRESH_MS;tick();return;}if(autoRefreshTimer)return;autoRefreshTimer=setTimeout(()=>{autoRefreshTimer=0;nextAutoRefreshAt=Date.now()+MIN_AUTO_REFRESH_MS;tick();},Math.max(0,nextAutoRefreshAt-now));}" +
