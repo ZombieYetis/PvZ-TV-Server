@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.nio.charset.StandardCharsets;
 
 final class AnalyticsCollector {
-    private static Set<Long> settlementVersions = Set.of(3227L, 3229L, 3232L, 3233L);
+    private static Set<Long> settlementVersions = Set.of(3227L, 3235L);
     private static final int MAX_FINAL_PICKS_PER_SIDE = 8;
     private static final int MAX_EVENTS = 512;
     private static final int MAX_STATS_CARDS = 4096;
