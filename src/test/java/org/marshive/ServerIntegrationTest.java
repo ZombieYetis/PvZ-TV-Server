@@ -15,7 +15,7 @@ public class ServerIntegrationTest {
         int base = availableBase();
         Path directory = Files.createTempDirectory(Path.of("target"), "server-integration-").toAbsolutePath();
         Path log = directory.resolve("server.log");
-        Process process = startServer(base, directory);
+        Process process = startServer(base, directory, "--metrics-versions=3229");
         try {
             awaitReady(base, process);
             // Churn must release IP connection slots rather than exhausting the per-IP limit.
@@ -35,6 +35,8 @@ public class ServerIntegrationTest {
             assertEquals("OK_DUP", metrics(base, settlement));
             assertEquals("OK", metrics(base, "SETTLE|event-limit|1|PLANT_WIN|100|"
                     + "0,P,K,0;".repeat(512) + "|plant_name=Test&netplay_version=3229\n"));
+            assertEquals("ERR", metrics(base, "SETTLE|over-event-limit|1|PLANT_WIN|100|"
+                    + "0,P,K,0;".repeat(513) + "|plant_name=TooManyEvents&netplay_version=3229\n"));
             for (String version : List.of("", "&netplay_version=3228", "&netplay_version=3307",
                     "&netplay_version=3307&netplay_version=3229")) {
                 assertEquals("ERR", metrics(base, "SETTLE|rejected-version|1|PLANT_WIN|100|0,P,K,0"
@@ -45,8 +47,10 @@ public class ServerIntegrationTest {
             String stream = httpGet(base + 4000, "/api/stream");
             assertTrue(stream.contains("retry: 15000"));
             assertTrue(stream.contains("event: settle"));
-            assertTrue(httpGet(base + 4000, "/api/recent-matches").contains("Test"));
-            assertFalse(httpGet(base + 4000, "/api/recent-matches").contains("WrongVersion"));
+            String recentMatches = httpGet(base + 4000, "/api/recent-matches");
+            assertTrue(recentMatches.contains("Test"));
+            assertFalse(recentMatches.contains("WrongVersion"));
+            assertFalse(recentMatches.contains("TooManyEvents"));
             verifyExtendedCardStatistics(base);
             verifyModeSettlements(base, directory);
             verifyVersionStatistics(base, directory);
@@ -276,7 +280,7 @@ public class ServerIntegrationTest {
         }
         for (int restart = 0; restart < 2; restart++) {
             int base = availableBase();
-            Process process = startServer(base, directory);
+            Process process = startServer(base, directory, "--metrics-versions=3233");
             try {
                 awaitReady(base, process);
                 assertEquals(restart == 0 ? "OK" : "OK_DUP", metrics(base,
