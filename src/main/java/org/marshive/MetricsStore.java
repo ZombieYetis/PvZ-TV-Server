@@ -29,6 +29,21 @@ final class MetricsStore {
         FAILED
     }
 
+    static void initializeAsync() {
+        // Historical side repair / deck rebuild can be expensive on a large database.
+        // Never block the dashboard HTTP port from coming online while it runs.
+        Thread metricsInitThread = new Thread(() -> {
+            System.out.println("[METRICS_DB] background initialization started");
+            if (!initialize()) {
+                System.out.println("[METRICS_DB] background initialization failed; historical side repair was not applied");
+            } else {
+                System.out.println("[METRICS_DB] background initialization finished");
+            }
+        }, "pvz-metrics-init");
+        metricsInitThread.setDaemon(true);
+        metricsInitThread.start();
+    }
+
     static boolean initialize() {
         synchronized (MetricsStore.class) {
             return ensureInit();

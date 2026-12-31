@@ -91,6 +91,7 @@ public class ClientHandler {
 
     private final ByteBuffer readBuf = ByteBuffer.allocate(64 * 1024);
     private final Queue<ByteBuffer> writeQ = new ArrayDeque<>();
+    private ByteBuffer[] writeBatch;
     private byte[] spectatorRelayAssembleBuf = new byte[4096];
     private int spectatorRelayAssembleLen = 0;
 
@@ -181,15 +182,28 @@ public class ClientHandler {
     void onWritable() throws IOException {
         if (closed) return;
         while (!writeQ.isEmpty()) {
-            ByteBuffer b = writeQ.peek();
-            ch.write(b);
-            if (b.hasRemaining()) {
-                refreshInterestOps();
-                return;
+            if (writeQ.size() == 1) {
+                ch.write(writeQ.peek());
+            } else {
+                // Snapshot chunks are small. Gather them without copying or changing frame boundaries.
+                if (writeBatch == null) writeBatch = new ByteBuffer[64];
+                int count = 0;
+                for (ByteBuffer b : writeQ) {
+                    writeBatch[count++] = b;
+                    if (count == writeBatch.length) break;
+                }
+                try {
+                    ch.write(writeBatch, 0, count);
+                } finally {
+                    Arrays.fill(writeBatch, 0, count, null);
+                }
             }
-            writeQ.poll();
-            retainedWriteBytes -= b.capacity();
-            WRITE_BUDGET.release(b.capacity());
+            if (writeQ.peek().hasRemaining()) break;
+            do {
+                ByteBuffer b = writeQ.remove();
+                retainedWriteBytes -= b.capacity();
+                WRITE_BUDGET.release(b.capacity());
+            } while (!writeQ.isEmpty() && !writeQ.peek().hasRemaining());
         }
         refreshInterestOps();
     }

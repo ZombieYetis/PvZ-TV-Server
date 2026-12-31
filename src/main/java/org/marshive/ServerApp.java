@@ -134,6 +134,8 @@ public class ServerApp {
             DashboardServer.start(dashboardPort);
         } else {
             System.out.println("[DASHBOARD] disabled");
+            // Hosted results wait for durable storage even without the dashboard.
+            if (HostedMatch.enabled()) MetricsStore.initializeAsync();
         }
 
         long lastRoomCleanAt = System.currentTimeMillis();

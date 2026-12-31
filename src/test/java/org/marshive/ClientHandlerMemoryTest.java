@@ -55,6 +55,21 @@ public class ClientHandlerMemoryTest {
         assertEquals(0, ClientHandler.queuedWriteBytes());
     }
 
+    @Test public void gatheredWriteRetainsPartialFrameAndReleasesOnlyCompletedFrames() throws Exception {
+        TestChannel channel = new TestChannel();
+        ClientHandler handler = handler(channel);
+        for (int i = 0; i < 70; ++i) enqueue(handler, new byte[]{(byte) i, 2});
+        channel.writeQuota = 129;
+        handler.onWritable();
+        assertEquals(12, ClientHandler.queuedWriteBytes());
+        assertEquals(6, ClientHandler.queuedWriteBuffers());
+        handler.onWritable(); // Socket still blocked.
+        assertEquals(12, ClientHandler.queuedWriteBytes());
+        channel.writeQuota = 11;
+        handler.onWritable();
+        assertEquals(0, ClientHandler.queuedWriteBuffers());
+    }
+
     @Test public void closingPartiallyWrittenConnectionReleasesBudgetExactlyOnce() throws Exception {
         TestChannel channel = new TestChannel();
         ClientHandler handler = handler(channel);
