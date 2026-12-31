@@ -46,7 +46,9 @@ final class HostedMatch {
     }
 
     static boolean start(Room room, Selector selector, String guestName) {
-        if (!enabled() || !slots.tryAcquire()) return false;
+        if (!enabled() || !slots.tryAcquire()) {
+            return false;
+        }
         HostedMatch match = new HostedMatch(room, selector, guestName);
         room.match = match;
         active.add(match);
@@ -77,7 +79,9 @@ final class HostedMatch {
         boolean starting = true;
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             listener = server;
-            if (closed) return;
+            if (closed) {
+                return;
+            }
             directory = Files.createTempDirectory("pvz-match-");
             String token = UUID.randomUUID().toString();
             ProcessBuilder builder = new ProcessBuilder(Path.of(ENGINE).toAbsolutePath().toString(), "--server",
@@ -89,22 +93,31 @@ final class HostedMatch {
             env.put("PVZ_MATCH_ROOM", Integer.toString(room.getId()));
             env.put("PVZ_SEAT_0", room.getName().substring(4));
             env.put("PVZ_SEAT_1", guestName);
-            if (closed) return;
+            if (closed) {
+                return;
+            }
             process = builder.directory(directory.toFile()).redirectErrorStream(true)
                     .redirectOutput(directory.resolve("engine.log").toFile()).start();
-            if (closed) return;
+            if (closed) {
+                return;
+            }
             server.setSoTimeout(STARTUP_TIMEOUT_MS);
             try (Socket socket = server.accept()) {
                 connection = socket;
                 server.close();
-                if (closed) return;
+                if (closed) {
+                    return;
+                }
                 socket.setTcpNoDelay(true);
                 socket.setSoTimeout(5000);
                 DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
-                if (!Arrays.equals(in.readNBytes(36), token.getBytes(StandardCharsets.US_ASCII)))
+                if (!Arrays.equals(in.readNBytes(36), token.getBytes(StandardCharsets.US_ASCII))) {
                     throw new IOException("Unexpected worker");
+                }
                 socket.setSoTimeout(90000);
-                if (closed) return;
+                if (closed) {
+                    return;
+                }
                 ready = true;
                 starting = false;
                 startupSlots.release();
@@ -114,33 +127,47 @@ final class HostedMatch {
                     int route = in.readUnsignedByte();
                     if (route == 3) {
                         int size = in.readInt();
-                        if (size < 1 || size > ResourceLimits.MAX_SETTLEMENT_BYTES) throw new IOException("Record size");
+                        if (size < 1 || size > ResourceLimits.MAX_SETTLEMENT_BYTES) {
+                            throw new IOException("Record size");
+                        }
                         byte[] record = new byte[size];
                         in.readFully(record);
                         settle(new String(record, StandardCharsets.UTF_8).stripTrailing());
                         continue;
                     }
-                    if (route > 2) throw new IOException("Unknown worker route");
+                    if (route > 2) {
+                        throw new IOException("Unknown worker route");
+                    }
                     int type = in.readUnsignedByte(), size = in.readUnsignedByte();
-                    if (size < 2) throw new IOException("Invalid worker event");
+                    if (size < 2) {
+                        throw new IOException("Invalid worker event");
+                    }
                     byte[] packet = new byte[size + 1];
                     packet[0] = (byte) route;
                     packet[1] = (byte) type;
                     packet[2] = (byte) size;
                     in.readFully(packet, 3, size - 2);
-                    if (!outputs.offer(packet)) throw new IOException("Worker output overflow");
+                    if (!outputs.offer(packet)) {
+                        throw new IOException("Worker output overflow");
+                    }
                     selector.wakeup();
                 }
             }
         } catch (Exception e) {
-            if (!closed) fail(e);
+            if (!closed) {
+                fail(e);
+            }
         } finally {
             closed = true;
             inputs.offer(new byte[0]);
             try {
-                if (process != null && !process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly().waitFor();
+                if (process != null && !process.waitFor(2, TimeUnit.SECONDS)) {
+                    process.destroyForcibly().waitFor();
+                }
             } catch (InterruptedException e) {
-                if (process != null) process.destroyForcibly();
+                if (process != null) {
+                    process.destroyForcibly();
+                }
                 Thread.currentThread().interrupt();
             }
             slots.release();
@@ -150,15 +177,20 @@ final class HostedMatch {
                 selector.wakeup();
             }
             if (directory != null) {
-                if (failure != null) System.err.println(id + " diagnostics: " + directory);
-                else removeWorkingDirectory(directory);
+                if (failure != null) {
+                    System.err.println(id + " diagnostics: " + directory);
+                } else {
+                    removeWorkingDirectory(directory);
+                }
             }
         }
     }
 
     private static void removeWorkingDirectory(Path directory) {
         try (var paths = Files.walk(directory)) {
-            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(path);
+            }
         } catch (IOException e) {
             System.err.println("Worker cleanup: " + e);
         }
@@ -166,10 +198,16 @@ final class HostedMatch {
 
     private volatile boolean settled;
     private void settle(String line) throws IOException {
-        if (settled) return;
-        if (!line.startsWith("SETTLE|" + id + "|" + room.getId() + "|")) throw new IOException("Wrong match");
+        if (settled) {
+            return;
+        }
+        if (!line.startsWith("SETTLE|" + id + "|" + room.getId() + "|")) {
+            throw new IOException("Wrong match");
+        }
         String status = AnalyticsCollector.ingestHosted(line);
-        if (!status.equals("OK") && !status.equals("OK_DUP")) throw new IOException("Settlement: " + status);
+        if (!status.equals("OK") && !status.equals("OK_DUP")) {
+            throw new IOException("Settlement: " + status);
+        }
         settled = true;
         System.out.println(id + " settled");
     }
@@ -179,11 +217,15 @@ final class HostedMatch {
             OutputStream out = socket.getOutputStream();
             while (!closed) {
                 byte[] next = inputs.take();
-                if (next.length == 0) return;
+                if (next.length == 0) {
+                    return;
+                }
                 out.write(next);
             }
         } catch (IOException | InterruptedException e) {
-            if (!closed) fail(e);
+            if (!closed) {
+                fail(e);
+            }
         }
     }
 
@@ -191,7 +233,9 @@ final class HostedMatch {
         byte[] message = new byte[event.length + 1];
         message[0] = (byte) seat;
         System.arraycopy(event, 0, message, 1, event.length);
-        if (!inputs.offer(message)) throw new IOException("Worker input overflow");
+        if (!inputs.offer(message)) {
+            throw new IOException("Worker input overflow");
+        }
     }
 
     int missingSeat() { return missing; }
@@ -234,11 +278,14 @@ final class HostedMatch {
     void playerEvent(ClientHandler source, byte[] event) throws IOException {
         RelayReconnect r = room.reconnect;
         if (r.state == NONE) {
-            if ((event[0] & 255) < 240 && !settled && (source == players[0] || source == players[1]))
+            if ((event[0] & 255) < 240 && !settled && (source == players[0] || source == players[1])) {
                 input(source == players[0] ? 0 : 1, event);
+            }
         } else if (source == r.candidate && r.state == SYNCING && r.snapshotEnded && event.length == 16 &&
                 (event[0] & 255) == CONTROL && event[2] == LOADED && intAt(event, 4) == r.epoch && intAt(event, 8) == r.transfer) {
-            if (intAt(event, 12) != 1) throw new IOException("Client could not restore snapshot");
+            if (intAt(event, 12) != 1) {
+                throw new IOException("Client could not restore snapshot");
+            }
             r.state = RESUMING;
             input(2, event);
         }
@@ -248,7 +295,9 @@ final class HostedMatch {
         RelayReconnect r = room.reconnect;
         byte[] resume = control(RESUME, NONE, r.epoch, r.transfer, 0);
         if (timeout) {
-            if (r.candidate != null) r.candidate.detachHosted("Reconnect expired");
+            if (r.candidate != null) {
+                r.candidate.detachHosted("Reconnect expired");
+            }
             deadline = System.currentTimeMillis() + 30_000;
         } else {
             players[missing] = r.candidate;
@@ -257,26 +306,41 @@ final class HostedMatch {
         r.candidate = null;
         r.state = NONE;
         input(2, resume);
-        for (ClientHandler player : players) if (player != null) player.enqueueRaw(resume);
+        for (ClientHandler player : players) {
+            if (player != null) {
+                player.enqueueRaw(resume);
+            }
+        }
         ClientHandler.reconnectViewers(room, resume);
         // On timeout the original engine determines the winning side just as for a concession.
-        if (timeout) input(missing, new byte[]{54, 2});
+        if (timeout) {
+            input(missing, new byte[]{54, 2});
+        }
     }
 
     private void workerControl(byte[] event) throws IOException {
         RelayReconnect r = room.reconnect;
         if ((event[0] & 255) != CONTROL) {
-            if (r.state == SYNCING && r.candidate != null) ClientHandler.forwardSnapshot(room, event);
+            if (r.state == SYNCING && r.candidate != null) {
+                ClientHandler.forwardSnapshot(room, event);
+            }
             return;
         }
-        if (event.length != 16 || intAt(event, 4) != r.epoch || intAt(event, 8) != r.transfer) return;
+        if (event.length != 16 || intAt(event, 4) != r.epoch || intAt(event, 8) != r.transfer) {
+            return;
+        }
         if (event[2] == FROZEN && r.state == FREEZING) {
             if (intAt(event, 12) == 1) {
                 r.state = WAITING;
                 notifyReconnectState();
-            } else finish("Scene cannot be resumed");
-        } else if (event[2] == COMMIT && r.state == RESUMING) resume(false);
-        else if (event[2] == LOADED && r.state == SYNCING) finish("Snapshot unavailable");
+            } else {
+                finish("Scene cannot be resumed");
+            }
+        } else if (event[2] == COMMIT && r.state == RESUMING) {
+            resume(false);
+        } else if (event[2] == LOADED && r.state == SYNCING) {
+            finish("Snapshot unavailable");
+        }
     }
 
     static void tick(long now) {
@@ -311,14 +375,18 @@ final class HostedMatch {
             finish(failure != null ? failure : "Worker stopped or timed out");
             return;
         }
-        if (!ready) return;
+        if (!ready) {
+            return;
+        }
         if (!announced) {
             announced = true;
             room.getHost().beginRelayFallback(room);
             // Protocol 3239 clients time out after 70 s, including time in the queue.
             deadline = Math.min(now + HANDSHAKE_TIMEOUT_MS, queuedAt + STARTUP_TIMEOUT_MS + HANDSHAKE_TIMEOUT_MS);
         }
-        if (!room.isRelayDataOpen()) return;
+        if (!room.isRelayDataOpen()) {
+            return;
+        }
         if (room.reconnect.state != NONE && now >= reconnectUntil) {
             if (!playing || room.reconnect.state == FREEZING) {
                 finish("Reconnect expired before play");
@@ -328,46 +396,82 @@ final class HostedMatch {
         }
         for (int i = 0; i < 1024; ++i) {
             byte[] packet = outputs.poll();
-            if (packet == null) break;
-            if (resultSent) continue;
+            if (packet == null) {
+                break;
+            }
+            if (resultSent) {
+                continue;
+            }
             byte[] event = Arrays.copyOfRange(packet, 1, packet.length);
             int type = event[0] & 255;
             if (type >= CONTROL && type <= END) {
                 workerControl(event);
-                if (closed) return;
+                if (closed) {
+                    return;
+                }
                 continue;
             }
-            if (type == 160) playing = true; // START_LEVEL, protocol 3239
+            if (type == 160) {
+                playing = true; // START_LEVEL, protocol 3239
+            }
             if (type == 55) { // Final winner, sent only after the private settlement record.
-                if (!settled || packet[0] != 2 || event.length != 3) throw new IOException("Unexpected match result");
+                if (!settled || packet[0] != 2 || event.length != 3) {
+                    throw new IOException("Unexpected match result");
+                }
                 resultSent = true;
                 deadline = now + 10_000;
             }
             if (type < 240) {
                 for (int seat = 0; seat < 2; seat++) {
                     ClientHandler player = players[seat];
-                    if (player == null || (packet[0] != 2 && packet[0] != seat)) continue;
+                    if (player == null || (packet[0] != 2 && packet[0] != seat)) {
+                        continue;
+                    }
                     try { player.enqueueRaw(event); }
                     catch (IOException e) { player.close(e.toString()); }
                 }
             }
-            if (packet[0] == 2) ClientHandler.reconnectViewers(room, event);
+            if (packet[0] == 2) {
+                ClientHandler.reconnectViewers(room, event);
+            }
         }
-        if (!outputs.isEmpty()) selector.wakeup();
+        if (!outputs.isEmpty()) {
+            selector.wakeup();
+        }
     }
 
     void opened() { deadline = System.currentTimeMillis() + 2 * 60 * 60 * 1000L; }
 
     void finish(String reason) {
-        if (!active.remove(this)) return;
-        if (waiting.remove(this)) slots.release(); // No worker will run the cleanup block.
+        if (!active.remove(this)) {
+            return;
+        }
+        if (waiting.remove(this)) {
+            slots.release(); // No worker will run the cleanup block.
+        }
         closed = true;
         room.match = null;
-        try { if (listener != null) listener.close(); } catch (IOException ignored) {}
-        try { if (connection != null) connection.close(); } catch (IOException ignored) {}
+        try {
+            if (listener != null) {
+                listener.close();
+            }
+        } catch (IOException ignored) {}
+        try {
+            if (connection != null) {
+                connection.close();
+            }
+        } catch (IOException ignored) {}
         room.getHost().closeHostedRoom(room);
-        if (room.reconnect.candidate != null) room.reconnect.candidate.detachHosted(reason);
-        for (ClientHandler player : players) if (player != null) player.detachHosted(reason);
-        for (ClientHandler viewer : room.snapshotSpectators()) viewer.detachHosted(reason);
+        if (room.reconnect.candidate != null) {
+            room.reconnect.candidate.detachHosted(reason);
+        }
+        for (ClientHandler player : players) {
+            if (player != null) {
+                player.detachHosted(reason);
+            }
+        }
+        for (ClientHandler viewer : room.snapshotSpectators()) {
+            viewer.detachHosted(reason);
+        }
     }
 }

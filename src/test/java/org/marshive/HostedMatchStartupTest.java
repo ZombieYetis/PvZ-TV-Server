@@ -25,9 +25,13 @@ public class HostedMatchStartupTest {
         Process child = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             assertTrue(child.waitFor(20, TimeUnit.SECONDS));
-            if (child.exitValue() != 0) fail(new String(Files.readAllBytes(log), java.nio.charset.StandardCharsets.UTF_8));
+            if (child.exitValue() != 0) {
+                fail(new String(Files.readAllBytes(log), java.nio.charset.StandardCharsets.UTF_8));
+            }
         } finally {
-            if (child.isAlive()) child.destroyForcibly().waitFor();
+            if (child.isAlive()) {
+                child.destroyForcibly().waitFor();
+            }
         }
     }
 
@@ -73,7 +77,9 @@ public class HostedMatchStartupTest {
             Room first = room(5, () -> {
                 firstStarted.countDown();
                 try {
-                    if (!proceed.await(8, TimeUnit.SECONDS)) throw new AssertionError("launch gate timeout");
+                    if (!proceed.await(8, TimeUnit.SECONDS)) {
+                        throw new AssertionError("launch gate timeout");
+                    }
                 } catch (InterruptedException e) {
                     throw new AssertionError(e);
                 }

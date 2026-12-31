@@ -186,11 +186,15 @@ public class ClientHandler {
                 ch.write(writeQ.peek());
             } else {
                 // Snapshot chunks are small. Gather them without copying or changing frame boundaries.
-                if (writeBatch == null) writeBatch = new ByteBuffer[64];
+                if (writeBatch == null) {
+                    writeBatch = new ByteBuffer[64];
+                }
                 int count = 0;
                 for (ByteBuffer b : writeQ) {
                     writeBatch[count++] = b;
-                    if (count == writeBatch.length) break;
+                    if (count == writeBatch.length) {
+                        break;
+                    }
                 }
                 try {
                     ch.write(writeBatch, 0, count);
@@ -198,7 +202,9 @@ public class ClientHandler {
                     Arrays.fill(writeBatch, 0, count, null);
                 }
             }
-            if (writeQ.peek().hasRemaining()) break;
+            if (writeQ.peek().hasRemaining()) {
+                break;
+            }
             do {
                 ByteBuffer b = writeQ.remove();
                 retainedWriteBytes -= b.capacity();
@@ -215,8 +221,9 @@ public class ClientHandler {
         if (reconnectRoom != null && reconnectRoom.getProtocolVersion() >= RelayReconnect.VERSION
                 && reconnectRoom.isGaming() && reconnectRoom.isRelayMode() && !isSpectator) {
             if ((reconnectRoom.match == null || reconnectRoom.isRelayDataOpen()) &&
-                    nowMillis - lastActiveAtMillis >= RelayReconnect.HEARTBEAT_TIMEOUT_MS)
+                    nowMillis - lastActiveAtMillis >= RelayReconnect.HEARTBEAT_TIMEOUT_MS) {
                 throw new IOException("Relay heartbeat timeout");
+            }
             if (isHost && reconnectRoom.match == null) {
                 RelayReconnect r = reconnectRoom.reconnect;
                 if (r.state != RelayReconnect.NONE && r.state != RelayReconnect.WAITING
@@ -327,9 +334,11 @@ public class ClientHandler {
         for (byte[] event : events) {
             int type = event[0] & 0xFF;
             if (room.match != null) {
-                if (type == RelayReconnect.CONTROL && event.length == 16 && event[2] == RelayReconnect.PING)
+                if (type == RelayReconnect.CONTROL && event.length == 16 && event[2] == RelayReconnect.PING) {
                     enqueueRaw(RelayReconnect.control(RelayReconnect.PONG, 0, 0, 0, 0));
-                else room.match.playerEvent(this, event);
+                } else {
+                    room.match.playerEvent(this, event);
+                }
                 continue;
             }
             if (room != null && room.getProtocolVersion() >= RelayReconnect.VERSION) {
@@ -642,8 +651,11 @@ public class ClientHandler {
             writeIntTo(result, 1, roomId);
             writeIntTo(result, 5, r.epoch);
             writeIntTo(result, 9, r.transfer);
-            if (room.match == null) reconnectState(room.getHost(), room);
-            else room.match.notifyReconnectState();
+            if (room.match == null) {
+                reconnectState(room.getHost(), room);
+            } else {
+                room.match.notifyReconnectState();
+            }
         }
         sendFrame(RespType.RECONNECT_RESULT.code, result);
     }
@@ -657,7 +669,9 @@ public class ClientHandler {
         }
         byte[] payload = new byte[8];
         writeIntTo(payload, 0, epoch); writeIntTo(payload, 4, transfer);
-        if (room.match != null) payload = ByteBuffer.allocate(9).put(payload).put((byte) room.match.missingSeat()).array();
+        if (room.match != null) {
+            payload = ByteBuffer.allocate(9).put(payload).put((byte) room.match.missingSeat()).array();
+        }
         sendFrame(RespType.RECONNECT_GO.code, payload); // Last framed response on this connection.
         relayDataMode = true;
         relayPeer = null;
@@ -665,8 +679,11 @@ public class ClientHandler {
         r.state = RelayReconnect.SYNCING;
         r.deadline = System.currentTimeMillis() + RelayReconnect.TIMEOUT_MS;
         byte[] sync = RelayReconnect.control(RelayReconnect.SYNC, r.state, epoch, transfer, 0);
-        if (room.match == null) room.getHost().enqueueRaw(sync);
-        else room.match.input(2, sync);
+        if (room.match == null) {
+            room.getHost().enqueueRaw(sync);
+        } else {
+            room.match.input(2, sync);
+        }
     }
 
     private static void reconnectState(ClientHandler target, Room room) {
@@ -770,14 +787,19 @@ public class ClientHandler {
             valid = true;
         }
         if (!valid) {
-            if (room.match != null) throw new IOException("Invalid worker snapshot");
+            if (room.match != null) {
+                throw new IOException("Invalid worker snapshot");
+            }
             failReconnect(room);
             return true;
         }
         r.deadline = Math.min(System.currentTimeMillis() + RelayReconnect.TIMEOUT_MS, r.attemptDeadline);
         try { r.candidate.enqueueRaw(event); } catch (IOException e) {
-            if (room.match != null) r.candidate.close("Snapshot delivery failed");
-            else failReconnect(room);
+            if (room.match != null) {
+                r.candidate.close("Snapshot delivery failed");
+            } else {
+                failReconnect(room);
+            }
         }
         return true;
     }
@@ -899,7 +921,9 @@ public class ClientHandler {
             currentRoom.resetP2pOk();
         }
         AnalyticsCollector.onMatchStart(currentRoom.getId());
-        if (currentRoom.match != null) return; // Begin the handshake only after the engine loads.
+        if (currentRoom.match != null) {
+            return; // Begin the handshake only after the engine loads.
+        }
         boolean p2pStarted;
         if (currentRoom.isForceRelay()) {
             p2pStarted = false;
@@ -1259,8 +1283,11 @@ public class ClientHandler {
         sendRelayStateToSpectator(room, this);
         if (spectatorRelayOpen && room.getProtocolVersion() >= (room.getName().startsWith("[COOP]") ? 3225 : 3214)) {
             byte[] request = {(byte) 240, 2};
-            if (room.match != null) room.match.input(2, request);
-            else room.getHost().enqueueRaw(request);
+            if (room.match != null) {
+                room.match.input(2, request);
+            } else {
+                room.getHost().enqueueRaw(request);
+            }
         }
     }
 

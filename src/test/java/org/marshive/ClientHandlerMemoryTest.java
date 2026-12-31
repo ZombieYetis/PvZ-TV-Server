@@ -58,7 +58,9 @@ public class ClientHandlerMemoryTest {
     @Test public void gatheredWriteRetainsPartialFrameAndReleasesOnlyCompletedFrames() throws Exception {
         TestChannel channel = new TestChannel();
         ClientHandler handler = handler(channel);
-        for (int i = 0; i < 70; ++i) enqueue(handler, new byte[]{(byte) i, 2});
+        for (int i = 0; i < 70; ++i) {
+            enqueue(handler, new byte[]{(byte) i, 2});
+        }
         channel.writeQuota = 129;
         handler.onWritable();
         assertEquals(12, ClientHandler.queuedWriteBytes());

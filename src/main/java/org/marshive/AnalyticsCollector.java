@@ -83,8 +83,12 @@ final class AnalyticsCollector {
             boolean zombieWin = "ZOMBIE_WIN".equals(winner);
             if (!plantWin && !zombieWin) return "ERR";
             SettlementMeta meta = parseMeta(metaRaw);
-            if (hosted != settleId.startsWith("hosted-") || hosted != (meta.netplayVersion == HostedMatch.VERSION)) return "ERR";
-            if (!hosted && !settlementVersions.contains(meta.netplayVersion)) return "ERR";
+            if (hosted != settleId.startsWith("hosted-") || hosted != (meta.netplayVersion == HostedMatch.VERSION)) {
+                return "ERR";
+            }
+            if (!hosted && !settlementVersions.contains(meta.netplayVersion)) {
+                return "ERR";
+            }
 
             List<MatchEvent> events = new ArrayList<>();
             if (!eventsRaw.isEmpty()) {
