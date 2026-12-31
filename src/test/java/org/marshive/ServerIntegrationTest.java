@@ -75,7 +75,11 @@ public class ServerIntegrationTest {
                     assertEquals(RelayReconnect.RESUME, until(first, RelayReconnect.CONTROL)[2]);
                     assertEquals(0, until(first, 55)[2]);
                 } else try (Socket back0 = connect(base); Socket back1 = connect(base)) {
+                    first.getOutputStream().write(new byte[]{52,3,1}); // pause
+                    for (Socket player : List.of(first, second)) assertEquals(1, until(player, 53)[2]);
+                    // Rejoining a paused match must wake the worker and broadcast a single resume.
                     reconnectHosted(first, second, back0, room, 0);
+                    for (Socket player : List.of(back0, second)) assertEquals(0, until(player, 53)[2]);
                     reconnectHosted(second, back0, back1, room, 1);
                     back0.getOutputStream().write(new byte[]{54,2,54,2});
                     for (Socket player : List.of(back0, back1)) assertEquals(1, until(player, 55)[2]);
