@@ -11,6 +11,135 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 public class ServerIntegrationTest {
+    @Test public void hostedVersus() throws Exception {
+        playHosted(false);
+    }
+
+    @Test public void hostedTimeout() throws Exception {
+        playHosted(true);
+    }
+
+    private void playHosted(boolean timeout) throws Exception {
+        org.junit.Assume.assumeTrue(HostedMatch.enabled());
+        int base = availableBase();
+        Path directory = Files.createTempDirectory(Path.of("target"), "hosted-").toAbsolutePath();
+        Process server = startServer(base, directory, "--metrics-versions=3238,3239");
+        try {
+            awaitReady(base, server);
+            assertEquals("ERR", metrics(base, "SETTLE|hosted-external|1001|PLANT_WIN|100||bg=0&netplay_version=3238\n"));
+            assertEquals("ERR", metrics(base, "SETTLE|external|1001|PLANT_WIN|100||bg=0&netplay_version=3239\n"));
+            ProcessHandle worker;
+            try (Socket first = connect(base); Socket second = connect(base)) {
+                first.setSoTimeout(45000);
+                second.setSoTimeout(45000);
+                first.getOutputStream().write(ByteBuffer.allocate(27).put((byte) 1).put((byte) 5)
+                        .put("[VS]A".getBytes(StandardCharsets.UTF_8)).putInt(HostedMatch.VERSION).putLong(1).putLong(2).array());
+                int room = ByteBuffer.wrap(frame(first, 0x81)).getInt();
+                second.getOutputStream().write(ByteBuffer.allocate(27).put((byte) 3).putInt(room)
+                        .putInt(HostedMatch.VERSION).put((byte) 1).put((byte) 'B').putLong(3).putLong(4).array());
+                assertEquals(1, frame(second, 0x83)[0]);
+                first.getOutputStream().write(5);
+                byte[] epoch = frame(first, 0x85);
+                assertArrayEquals(epoch, frame(second, 0x85));
+                byte[] ready = ByteBuffer.allocate(5).put((byte) 11).put(epoch).array();
+                first.getOutputStream().write(ready);
+                second.getOutputStream().write(ready);
+                assertEquals(0, frame(first, 0x8B)[4]);
+                assertEquals(1, frame(second, 0x8B)[4]);
+                Path engine = Path.of(System.getenv("PVZ_MATCH_ENGINE")).toRealPath();
+                worker = server.children().filter(p -> p.info().command().map(Path::of).filter(engine::equals).isPresent())
+                        .findFirst().orElseThrow(() -> new AssertionError("Missing match worker"));
+                first.getOutputStream().write(new byte[]{10,4,76,0}); // Day
+                for (Socket player : List.of(first, second)) {
+                    assertEquals(76, until(player, 9)[2]);
+                    until(player, 21); // sides unlocked
+                }
+                first.getOutputStream().write(new byte[]{19,3,1}); // room owner is zombie
+                second.getOutputStream().write(new byte[]{19,3,0});
+                for (Socket player : List.of(first, second)) assertEquals(2, until(player, 15)[2]);
+                first.getOutputStream().write(new byte[]{13,3,9}); // quick battle
+                for (Socket player : List.of(first, second)) until(player, 160);
+                first.getOutputStream().write(new byte[]{34,6,100,0,100,0,36,6,100,0,100,0});
+                until(first, 39);
+                second.getOutputStream().write(new byte[]{1,4,11,0});
+                assertEquals(11, until(second, 2, 37, 39)[2]);
+                if (timeout) {
+                    second.close();
+                    assertEquals(RelayReconnect.WAITING, until(first, RelayReconnect.CONTROL)[3]);
+                    // Keep seat zero online until the real reconnect window expires.
+                    for (int i = 0; i < 5; i++) {
+                        Thread.sleep(10_000);
+                        first.getOutputStream().write(RelayReconnect.control(RelayReconnect.PING, 0, 0, 0, 0));
+                        assertEquals(RelayReconnect.PONG, until(first, RelayReconnect.CONTROL)[2]);
+                    }
+                    assertEquals(RelayReconnect.RESUME, until(first, RelayReconnect.CONTROL)[2]);
+                    assertEquals(0, until(first, 55)[2]);
+                } else try (Socket back0 = connect(base); Socket back1 = connect(base)) {
+                    reconnectHosted(first, second, back0, room, 0);
+                    reconnectHosted(second, back0, back1, room, 1);
+                    back0.getOutputStream().write(new byte[]{54,2,54,2});
+                    for (Socket player : List.of(back0, back1)) assertEquals(1, until(player, 55)[2]);
+                }
+                try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db"));
+                     var st = db.createStatement(); var rows = st.executeQuery("SELECT room_id,winner,settle_id FROM match_results")) {
+                    assertTrue(rows.next());
+                    assertEquals(room, rows.getInt(1));
+                    assertEquals(timeout ? "ZOMBIE" : "PLANT", rows.getString(2));
+                    assertTrue(rows.getString(3).startsWith("hosted-"));
+                    assertFalse(rows.next());
+                }
+            }
+            worker.onExit().get(5, TimeUnit.SECONDS);
+        } finally {
+            server.destroy();
+            if (!server.waitFor(5, TimeUnit.SECONDS)) server.destroyForcibly();
+        }
+    }
+
+    private void reconnectHosted(Socket old, Socket other, Socket back, int room, int seat) throws IOException {
+        old.close();
+        byte[] waiting = until(other, RelayReconnect.CONTROL);
+        assertEquals(RelayReconnect.WAITING, waiting[3]);
+        back.getOutputStream().write(ByteBuffer.allocate(25).put((byte) 0x12).putInt(room).putInt(HostedMatch.VERSION)
+                .putLong(seat * 2L + 1).putLong(seat * 2L + 2).array());
+        byte[] result = frame(back, 0x91);
+        assertEquals(0, result[0]);
+        int epoch = RelayReconnect.intAt(result, 5), transfer = RelayReconnect.intAt(result, 9);
+        assertArrayEquals(RelayReconnect.control(RelayReconnect.STATE, RelayReconnect.ATTACHING, epoch, transfer, 0),
+                until(other, RelayReconnect.CONTROL));
+        back.getOutputStream().write(ByteBuffer.allocate(9).put((byte) 0x13).putInt(epoch).putInt(transfer).array());
+        assertEquals(seat, frame(back, 0x92)[8]);
+        byte[] begin = until(back, RelayReconnect.BEGIN);
+        int expected = RelayReconnect.intAt(begin, 14), hash = 0x811c9dc5, count = 0;
+        assertTrue(expected > 0);
+        for (;;) {
+            byte[] chunk = rawEvent(back);
+            if ((chunk[0] & 255) == RelayReconnect.END) break;
+            assertEquals(RelayReconnect.CHUNK, chunk[0] & 255);
+            assertEquals(count, RelayReconnect.intAt(chunk, 10));
+            count += chunk.length - 16;
+            for (int i = 16; i < chunk.length; ++i) hash = (hash ^ (chunk[i] & 255)) * 16777619;
+        }
+        assertEquals(expected, count);
+        assertEquals(RelayReconnect.intAt(begin, 18), hash);
+        back.getOutputStream().write(RelayReconnect.control(RelayReconnect.LOADED, 0, epoch, transfer, 1));
+        for (Socket player : List.of(back, other))
+            assertArrayEquals(RelayReconnect.control(RelayReconnect.RESUME, RelayReconnect.NONE, epoch, transfer, 0),
+                    until(player, RelayReconnect.CONTROL));
+    }
+
+    private byte[] until(Socket player, int type, int... forbidden) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        try {
+            while (System.nanoTime() < deadline) {
+                byte[] event = rawEvent(player);
+                for (int other : forbidden) assertNotEquals(other, event[0] & 255);
+                if ((event[0] & 255) == type) return event;
+            }
+        } catch (IOException e) { throw new IOException("Waiting for event " + type, e); }
+        throw new IOException("Missing event " + type);
+    }
+
     @Test public void serverSurvivesMalformedTrafficAndStillRelaysGames() throws Exception {
         int base = availableBase();
         Path directory = Files.createTempDirectory(Path.of("target"), "server-integration-").toAbsolutePath();

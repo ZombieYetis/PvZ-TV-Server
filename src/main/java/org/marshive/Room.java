@@ -11,6 +11,7 @@ public class Room {
     private final long createdAtMillis;
     private volatile ClientHandler guest;
     final RelayReconnect reconnect = new RelayReconnect();
+    HostedMatch match;
     private volatile boolean gaming = false;
     private volatile boolean p2pNegotiating = false;
     private volatile boolean p2pEstablished = false;

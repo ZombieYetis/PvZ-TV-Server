@@ -205,6 +205,7 @@ public class ServerApp {
                     h.close(e.getMessage());
                 }
             }
+            HostedMatch.tick(now);
             SettlementReplicator.onTick(now);
 
             // Run on the same selector thread as joins/start/reconnect, avoiding eviction races.

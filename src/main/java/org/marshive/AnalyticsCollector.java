@@ -44,6 +44,14 @@ final class AnalyticsCollector {
     }
 
     static String ingestSettlement(String line) {
+        return ingest(line, false);
+    }
+
+    static String ingestHosted(String line) {
+        return ingest(line, true);
+    }
+
+    private static String ingest(String line, boolean hosted) {
         if (line == null || line.length() > ResourceLimits.MAX_SETTLEMENT_BYTES) return "ERR";
         try {
             // New: SETTLE|settleId|roomId|winner|mainCounter|events|meta
@@ -75,7 +83,8 @@ final class AnalyticsCollector {
             boolean zombieWin = "ZOMBIE_WIN".equals(winner);
             if (!plantWin && !zombieWin) return "ERR";
             SettlementMeta meta = parseMeta(metaRaw);
-            if (!settlementVersions.contains(meta.netplayVersion)) return "ERR";
+            if (hosted != settleId.startsWith("hosted-") || hosted != (meta.netplayVersion == HostedMatch.VERSION)) return "ERR";
+            if (!hosted && !settlementVersions.contains(meta.netplayVersion)) return "ERR";
 
             List<MatchEvent> events = new ArrayList<>();
             if (!eventsRaw.isEmpty()) {
