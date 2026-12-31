@@ -15,6 +15,11 @@ final class HostedMatch {
     private static final String ENGINE = System.getenv("PVZ_MATCH_ENGINE");
     private static final String ASSETS = System.getenv("PVZ_MATCH_ASSETS");
     private static final Semaphore slots = new Semaphore(Math.max(0, Integer.getInteger("pvz.match.limit", 4)));
+    private static final Semaphore startupSlots = new Semaphore(Math.max(1, Integer.getInteger("pvz.match.startup.limit", 2)));
+    private static final Deque<HostedMatch> waiting = new ArrayDeque<>();
+    private static final int QUEUE_TIMEOUT_MS = 20_000;
+    private static final int STARTUP_TIMEOUT_MS = 45_000;
+    private static final int HANDSHAKE_TIMEOUT_MS = 20_000;
     private static final Set<HostedMatch> active = new HashSet<>();
     private final String id = "hosted-" + UUID.randomUUID();
     private final Room room;
@@ -33,7 +38,8 @@ final class HostedMatch {
     private volatile Socket connection;
     private volatile ServerSocket listener;
     private boolean announced;
-    private long deadline = System.currentTimeMillis() + 45_000;
+    private final long queuedAt = System.currentTimeMillis();
+    private long deadline = queuedAt + QUEUE_TIMEOUT_MS;
 
     static boolean enabled() {
         return ENGINE != null && !ENGINE.isBlank() && ASSETS != null && !ASSETS.isBlank();
@@ -44,7 +50,7 @@ final class HostedMatch {
         HostedMatch match = new HostedMatch(room, selector, guestName);
         room.match = match;
         active.add(match);
-        match.background(match::run);
+        waiting.addLast(match);
         return true;
     }
 
@@ -68,6 +74,7 @@ final class HostedMatch {
 
     private void run() {
         Path directory = null;
+        boolean starting = true;
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             listener = server;
             if (closed) return;
@@ -82,13 +89,15 @@ final class HostedMatch {
             env.put("PVZ_MATCH_ROOM", Integer.toString(room.getId()));
             env.put("PVZ_SEAT_0", room.getName().substring(4));
             env.put("PVZ_SEAT_1", guestName);
+            if (closed) return;
             process = builder.directory(directory.toFile()).redirectErrorStream(true)
                     .redirectOutput(directory.resolve("engine.log").toFile()).start();
             if (closed) return;
-            server.setSoTimeout(45000);
+            server.setSoTimeout(STARTUP_TIMEOUT_MS);
             try (Socket socket = server.accept()) {
                 connection = socket;
                 server.close();
+                if (closed) return;
                 socket.setTcpNoDelay(true);
                 socket.setSoTimeout(5000);
                 DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
@@ -97,6 +106,8 @@ final class HostedMatch {
                 socket.setSoTimeout(90000);
                 if (closed) return;
                 ready = true;
+                starting = false;
+                startupSlots.release();
                 selector.wakeup();
                 background(() -> writeInputs(socket));
                 while (!closed) {
@@ -133,6 +144,11 @@ final class HostedMatch {
                 Thread.currentThread().interrupt();
             }
             slots.release();
+            // Failed or cancelled launches still occupy a startup slot until the process exits.
+            if (starting) {
+                startupSlots.release();
+                selector.wakeup();
+            }
             if (directory != null) {
                 if (failure != null) System.err.println(id + " diagnostics: " + directory);
                 else removeWorkingDirectory(directory);
@@ -268,11 +284,27 @@ final class HostedMatch {
             try { match.update(now); }
             catch (IOException e) { match.finish(e.toString()); }
         }
+        // Only the selector owns the FIFO. Queued matches have no worker, listener or thread.
+        while (!waiting.isEmpty() && startupSlots.tryAcquire()) {
+            HostedMatch match = waiting.removeFirst();
+            match.deadline = now + STARTUP_TIMEOUT_MS;
+            try {
+                match.background(match::run);
+            } catch (RuntimeException e) {
+                startupSlots.release();
+                slots.release();
+                match.finish(e.toString());
+            }
+        }
     }
 
     private void update(long now) throws IOException {
         if (resultSent && now > deadline) {
             finish("Match complete");
+            return;
+        }
+        if (now > deadline && waiting.contains(this)) {
+            finish("Match startup queue timed out");
             return;
         }
         if (failure != null || closed || now > deadline || (process != null && !process.isAlive())) {
@@ -283,7 +315,8 @@ final class HostedMatch {
         if (!announced) {
             announced = true;
             room.getHost().beginRelayFallback(room);
-            deadline = now + 20_000;
+            // Protocol 3239 clients time out after 70 s, including time in the queue.
+            deadline = Math.min(now + HANDSHAKE_TIMEOUT_MS, queuedAt + STARTUP_TIMEOUT_MS + HANDSHAKE_TIMEOUT_MS);
         }
         if (!room.isRelayDataOpen()) return;
         if (room.reconnect.state != NONE && now >= reconnectUntil) {
@@ -327,6 +360,7 @@ final class HostedMatch {
 
     void finish(String reason) {
         if (!active.remove(this)) return;
+        if (waiting.remove(this)) slots.release(); // No worker will run the cleanup block.
         closed = true;
         room.match = null;
         try { if (listener != null) listener.close(); } catch (IOException ignored) {}

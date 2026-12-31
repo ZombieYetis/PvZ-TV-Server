@@ -16,7 +16,7 @@ $game = 'E:/DevProjects/PlantsVsZombies-TV'
 $env:PVZ_MATCH_ENGINE = "$game/build/windows-x64-release/bin/Release/Lawn.exe"
 $env:PVZ_MATCH_ASSETS = "$game/assets"
 mvn package
-java '-Dpvz.match.limit=4' -jar target/PvZ-TV-server.jar --base=8888 --shards=1
+java '-Dpvz.match.limit=4' '-Dpvz.match.startup.limit=2' -jar target/PvZ-TV-server.jar --base=8888 --shards=1
 ~~~
 
 Use absolute paths. Both environment variables must be present in the Java
@@ -42,8 +42,16 @@ rooms on a legacy relay, set SEXY_HOSTED_VS=0 in setup.env and restart.
 
 ## Match lifecycle
 
-- The server permits 45 seconds for native startup and 20 seconds for relay
-  readiness. Hosted rooms never negotiate direct P2P play.
+- `pvz.match.limit` (default 4) counts all admitted matches, including queued
+  and starting matches. When full, START returns ERR_FULL; lobbies are unaffected.
+- `pvz.match.startup.limit` (default 2, minimum 1) limits simultaneous engine
+  launches across all shards. Starts wait in FIFO order without spawning a
+  worker. A slot is reused after the engine connects and authenticates, or
+  after a failed launch is cleaned up. Playing matches do not hold startup slots.
+- Queueing is limited to 20 seconds. Native startup then gets 45 seconds and
+  relay readiness up to 20 seconds, with a 65-second overall budget to stay
+  below the 3239 client timeout. Disconnecting while queued cancels the start.
+  Hosted rooms never negotiate direct P2P play.
 - The client does not choose its seat in gameplay packets. Java tags each input
   with its connection's seat. Only the engine sends public gameplay events,
   private input replies and the final record. Plant deaths use the existing
