@@ -24,7 +24,8 @@ public enum MsgType {
     SWITCH_ROLE((byte) 0x10),
     RESERVE_SPECTATE((byte) 0x11),
     RECONNECT_JOIN((byte) 0x12),
-    RECONNECT_READY((byte) 0x13);
+    RECONNECT_READY((byte) 0x13),
+    QUERY_RECONNECT((byte) 0x14);
 
     public final byte code;
 

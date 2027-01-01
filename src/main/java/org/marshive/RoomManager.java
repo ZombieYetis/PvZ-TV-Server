@@ -3,7 +3,7 @@ package org.marshive;
 import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -11,7 +11,8 @@ import java.time.format.DateTimeFormatter;
 
 public class RoomManager {
     static final int MAX_ROOMS_PER_SHARD = 512;
-    private final Map<Integer, Room> rooms = new ConcurrentHashMap<>();
+    // 房间号按创建顺序递增，列表达到 255 间的上限时优先保留先建的房间。
+    private final Map<Integer, Room> rooms = new ConcurrentSkipListMap<>();
     private final AtomicInteger idGen;
     private final int shardId;
     private final PlayerNamePolicy names;

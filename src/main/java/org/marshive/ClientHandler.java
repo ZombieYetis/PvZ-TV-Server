@@ -75,6 +75,7 @@ public class ClientHandler {
     private int protocolVersion = NETPLAY_VERSION;
     private volatile String playerName = "";
     private UUID playerId;
+    private UUID lobbyPlayerId; // List ordering only; never binds a seat.
 
     private long lastActiveAtMillis = System.currentTimeMillis();
     private long p2pFallbackDeadlineAtMillis = 0L;
@@ -523,6 +524,15 @@ public class ClientHandler {
             }
             case QUERY: {
                 handleQuery();
+                return true;
+            }
+            case QUERY_RECONNECT: {
+                if (readBuf.remaining() < 16) return false;
+                UUID identity = new UUID(readBuf.getLong(), readBuf.getLong());
+                if (currentRoom == null) {
+                    lobbyPlayerId = identity;
+                    handleQuery();
+                }
                 return true;
             }
             case JOIN: {
@@ -1757,14 +1767,29 @@ public class ClientHandler {
 
     private byte[] buildRoomListPayload() {
         ArrayList<Room> list = new ArrayList<>();
+        int pinned = 0;
+        boolean requestIdentity = false;
         for (Room r : rm.allRooms()) {
+            if (currentRoom == null && r.reconnect.state == RelayReconnect.WAITING
+                    && r.getProtocolVersion() >= RelayReconnect.PLAYER_ID_VERSION && r.reconnect.guestId != null) {
+                if (lobbyPlayerId == null) {
+                    requestIdentity = true;
+                } else if (lobbyPlayerId.equals(r.reconnect.guestId) && pinned < 255) {
+                    // Reserve a slot even if this room was created after the first 255.
+                    if (list.size() == 255) list.remove(254);
+                    list.add(pinned++, r);
+                    continue;
+                }
+            }
+            if (list.size() >= 255) continue;
             boolean hasGuestSlot = !r.isGaming() && !r.isFull();
             boolean hasSpectateSlot = r.isSpectateAllowed() && r.spectatorCount() < MAX_SPECTATORS_PER_ROOM;
             if (!hasGuestSlot && !hasSpectateSlot && r.reconnect.state == RelayReconnect.NONE) continue;
-            if (list.size() >= 255) break;
             list.add(r);
         }
-        int total = 1;
+        // Optional ROOM_LIST trailer: QUERY_RECONNECT alone requests identification;
+        // otherwise only the matching room IDs follow it, never a player's UUID.
+        int total = 1 + (requestIdentity || pinned > 0 ? 1 + 4 * pinned : 0);
         for (Room r : list) {
             byte[] nb = r.getName().getBytes(StandardCharsets.UTF_8);
             total += 4 + 1 + 4 + 1 + Math.min(255, nb.length);
@@ -1794,6 +1819,13 @@ public class ClientHandler {
             p[off++] = (byte) nlen;
             System.arraycopy(nb, 0, p, off, nlen);
             off += nlen;
+        }
+        if (requestIdentity || pinned > 0) {
+            p[off++] = MsgType.QUERY_RECONNECT.code;
+            for (int i = 0; i < pinned; ++i) {
+                writeIntTo(p, off, list.get(i).getId());
+                off += 4;
+            }
         }
         return p;
     }
