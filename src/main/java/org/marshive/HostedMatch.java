@@ -26,7 +26,10 @@ final class HostedMatch {
     private final Selector selector;
     private final String guestName;
     private final ClientHandler[] players;
-    private int missing = -1;
+    private final UUID[] disconnectedIds = new UUID[2];
+    private int syncingSeat = -1;
+    private ClientHandler queuedPlayer;
+    private boolean forfeiting;
     private long reconnectUntil;
     private boolean playing;
     private boolean resultSent;
@@ -238,28 +241,88 @@ final class HostedMatch {
         }
     }
 
-    int missingSeat() { return missing; }
+    int syncingSeat() { return syncingSeat; }
 
-    void disconnected(ClientHandler player, UUID identity, String name) {
+    // A null identity is a lobby query for any available reconnect seat.
+    int availableSeat(UUID identity) {
+        RelayReconnect r = room.reconnect;
+        if (r.state == NONE || r.state == FREEZING || queuedPlayer != null || settled || forfeiting) {
+            return -1;
+        }
+        for (int seat = 0; seat < players.length; seat++) {
+            if (seat != syncingSeat && disconnectedIds[seat] != null &&
+                    (identity == null || identity.equals(disconnectedIds[seat]))) {
+                return seat;
+            }
+        }
+        return -1;
+    }
+
+    // Lawn sends one snapshot at a time. Hold a simultaneous join in framed mode
+    // until the first transfer commits or disconnects, without restarting the clock.
+    void reconnect(ClientHandler player, int seat) throws IOException {
+        if (syncingSeat >= 0) {
+            queuedPlayer = player;
+            return;
+        }
+        syncingSeat = seat;
+        room.reconnect.newAttempt(player);
+        notifyReconnectState();
+        try {
+            player.sendReconnectAccepted(room, seat == 0 ? room.getName() : guestName);
+        } catch (IOException e) {
+            player.close("Reconnect handshake delivery failed");
+        }
+    }
+
+    private void waitForRemainingPlayer() throws IOException {
+        int nextSeat = 1 - syncingSeat;
+        syncingSeat = -1;
+        room.reconnect.candidate = null;
+        room.reconnect.state = WAITING;
+        notifyReconnectState();
+        if (queuedPlayer != null) {
+            ClientHandler next = queuedPlayer;
+            queuedPlayer = null;
+            reconnect(next, nextSeat);
+        }
+    }
+
+    void disconnected(ClientHandler player, UUID identity) {
         RelayReconnect r = room.reconnect;
         try {
-            if (r.candidate == player) {
-                r.candidate = null;
-                r.state = WAITING;
-                notifyReconnectState();
+            if (queuedPlayer == player) {
+                queuedPlayer = null;
                 return;
             }
-            if (!room.isRelayDataOpen() || missing >= 0 || identity == null) {
+            if (r.candidate == player) {
+                waitForRemainingPlayer();
+                return;
+            }
+            if (!room.isRelayDataOpen() || identity == null) {
                 finish("Match abandoned");
                 return;
             }
-            missing = player == players[0] ? 0 : 1;
-            players[missing] = null;
-            if (settled) {
+            int seat = player == players[0] ? 0 : 1;
+            if (players[seat] != player) {
                 return;
             }
-            r.guestId = identity;
-            r.guestName = name;
+            players[seat] = null;
+            if (settled && players[1 - seat] == null) {
+                finish("Match complete");
+                return;
+            }
+            if (settled || forfeiting) {
+                return;
+            }
+            if (identity.equals(disconnectedIds[1 - seat])) {
+                finish("Ambiguous reconnect identities");
+                return;
+            }
+            disconnectedIds[seat] = identity;
+            if (r.state != NONE) {
+                return; // Both seats share one freeze, epoch and original 60 s deadline.
+            }
             r.begin();
             reconnectUntil = r.deadline;
             input(2, control(STATE, FREEZING, r.epoch, r.transfer, 0));
@@ -267,18 +330,26 @@ final class HostedMatch {
     }
 
     // Both WAITING and ATTACHING must update the transfer checked by RESUME.
-    void notifyReconnectState() throws IOException {
+    private void notifyReconnectState() throws IOException {
         RelayReconnect r = room.reconnect;
         byte[] state = control(STATE, r.state, r.epoch, r.transfer, 0);
         input(2, state);
-        players[1 - missing].enqueueRaw(state);
+        for (ClientHandler player : players) {
+            if (player != null) {
+                try {
+                    player.enqueueRaw(state);
+                } catch (IOException e) {
+                    player.close("Reconnect state delivery failed");
+                }
+            }
+        }
         ClientHandler.reconnectViewers(room, state);
     }
 
     void playerEvent(ClientHandler source, byte[] event) throws IOException {
         RelayReconnect r = room.reconnect;
         if (r.state == NONE) {
-            if ((event[0] & 255) < 240 && !settled && (source == players[0] || source == players[1])) {
+            if ((event[0] & 255) < 240 && !settled && !forfeiting && (source == players[0] || source == players[1])) {
                 input(source == players[0] ? 0 : 1, event);
             }
         } else if (source == r.candidate && r.state == SYNCING && r.snapshotEnded && event.length == 16 &&
@@ -295,14 +366,24 @@ final class HostedMatch {
         RelayReconnect r = room.reconnect;
         byte[] resume = control(RESUME, NONE, r.epoch, r.transfer, 0);
         if (timeout) {
+            if (players[0] == null && players[1] == null) {
+                finish("Both players disconnected");
+                return;
+            }
+            forfeiting = true;
             if (r.candidate != null) {
                 r.candidate.detachHosted("Reconnect expired");
             }
             deadline = System.currentTimeMillis() + 30_000;
         } else {
-            players[missing] = r.candidate;
-            missing = -1;
+            players[syncingSeat] = r.candidate;
+            disconnectedIds[syncingSeat] = null;
+            if (players[1 - syncingSeat] == null) {
+                waitForRemainingPlayer();
+                return;
+            }
         }
+        syncingSeat = -1;
         r.candidate = null;
         r.state = NONE;
         input(2, resume);
@@ -314,7 +395,7 @@ final class HostedMatch {
         ClientHandler.reconnectViewers(room, resume);
         // On timeout the original engine determines the winning side just as for a concession.
         if (timeout) {
-            input(missing, new byte[]{54, 2});
+            input(players[0] == null ? 0 : 1, new byte[]{54, 2});
         }
     }
 
@@ -393,6 +474,9 @@ final class HostedMatch {
                 return;
             }
             resume(true);
+            if (closed) {
+                return;
+            }
         }
         for (int i = 0; i < 1024; ++i) {
             byte[] packet = outputs.poll();
@@ -462,6 +546,9 @@ final class HostedMatch {
             }
         } catch (IOException ignored) {}
         room.getHost().closeHostedRoom(room);
+        if (queuedPlayer != null) {
+            queuedPlayer.detachHosted(reason);
+        }
         if (room.reconnect.candidate != null) {
             room.reconnect.candidate.detachHosted(reason);
         }

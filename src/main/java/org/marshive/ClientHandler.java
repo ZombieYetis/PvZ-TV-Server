@@ -643,30 +643,59 @@ public class ClientHandler {
     private void handleReconnectJoin(int roomId, int version, UUID identity) throws IOException {
         Room room = rm.getRoom(roomId);
         int error = 0;
-        if (currentRoom != null) error = 2;
-        else if (room == null) error = 1;
-        else if (version != room.getProtocolVersion() || version < RelayReconnect.PLAYER_ID_VERSION) error = 5;
-        else if (room.reconnect.state != RelayReconnect.WAITING) error = 2;
-        else if (!identity.equals(room.reconnect.guestId)) error = 3;
-        byte[] result = new byte[13];
-        result[0] = (byte) error;
-        if (error == 0) {
-            RelayReconnect r = room.reconnect;
-            r.newAttempt(this);
-            currentRoom = room;
-            protocolVersion = version;
-            playerName = r.guestName;
-            playerId = identity;
-            isHost = isSpectator = false;
-            writeIntTo(result, 1, roomId);
-            writeIntTo(result, 5, r.epoch);
-            writeIntTo(result, 9, r.transfer);
-            if (room.match == null) {
-                reconnectState(room.getHost(), room);
-            } else {
-                room.match.notifyReconnectState();
+        int seat = -1;
+        if (currentRoom != null) {
+            error = 2;
+        } else if (room == null) {
+            error = 1;
+        } else if (version != room.getProtocolVersion() || version < RelayReconnect.PLAYER_ID_VERSION) {
+            error = 5;
+        } else if (!canReconnect(room, null)) {
+            error = 2;
+        } else if (identity == null) {
+            error = 3;
+        } else if (room.match != null) {
+            seat = room.match.availableSeat(identity);
+            if (seat < 0) {
+                error = 3;
             }
+        } else if (!identity.equals(room.reconnect.guestId)) {
+            error = 3;
         }
+        if (error != 0) {
+            byte[] result = new byte[13];
+            result[0] = (byte) error;
+            sendFrame(RespType.RECONNECT_RESULT.code, result);
+            return;
+        }
+        currentRoom = room;
+        protocolVersion = version;
+        playerId = identity;
+        isHost = isSpectator = false;
+        if (room.match != null) {
+            room.match.reconnect(this, seat);
+        } else {
+            room.reconnect.newAttempt(this);
+            reconnectState(room.getHost(), room);
+            sendReconnectAccepted(room, room.reconnect.guestName);
+        }
+    }
+
+    private static boolean canReconnect(Room room, UUID identity) {
+        if (room.match != null) {
+            return room.match.availableSeat(identity) >= 0;
+        }
+        RelayReconnect r = room.reconnect;
+        return r.state == RelayReconnect.WAITING && r.guestId != null &&
+                (identity == null || identity.equals(r.guestId));
+    }
+
+    void sendReconnectAccepted(Room room, String name) throws IOException {
+        playerName = name;
+        byte[] result = new byte[13];
+        writeIntTo(result, 1, room.getId());
+        writeIntTo(result, 5, room.reconnect.epoch);
+        writeIntTo(result, 9, room.reconnect.transfer);
         sendFrame(RespType.RECONNECT_RESULT.code, result);
     }
 
@@ -680,7 +709,7 @@ public class ClientHandler {
         byte[] payload = new byte[8];
         writeIntTo(payload, 0, epoch); writeIntTo(payload, 4, transfer);
         if (room.match != null) {
-            payload = ByteBuffer.allocate(9).put(payload).put((byte) room.match.missingSeat()).array();
+            payload = ByteBuffer.allocate(9).put(payload).put((byte) room.match.syncingSeat()).array();
         }
         sendFrame(RespType.RECONNECT_GO.code, payload); // Last framed response on this connection.
         relayDataMode = true;
@@ -1770,11 +1799,11 @@ public class ClientHandler {
         int pinned = 0;
         boolean requestIdentity = false;
         for (Room r : rm.allRooms()) {
-            if (currentRoom == null && r.reconnect.state == RelayReconnect.WAITING
-                    && r.getProtocolVersion() >= RelayReconnect.PLAYER_ID_VERSION && r.reconnect.guestId != null) {
+            if (currentRoom == null && r.getProtocolVersion() >= RelayReconnect.PLAYER_ID_VERSION
+                    && canReconnect(r, lobbyPlayerId)) {
                 if (lobbyPlayerId == null) {
                     requestIdentity = true;
-                } else if (lobbyPlayerId.equals(r.reconnect.guestId) && pinned < 255) {
+                } else if (pinned < 255) {
                     // Reserve a slot even if this room was created after the first 255.
                     if (list.size() == 255) list.remove(254);
                     list.add(pinned++, r);
@@ -1810,7 +1839,10 @@ public class ClientHandler {
             if (r.isSpectateAllowed()) flags |= 16;
             if (r.isForceRelay()) flags |= 32;
             if (r.reconnect.state != RelayReconnect.NONE) flags |= 64;
-            if (r.reconnect.state != RelayReconnect.NONE && r.reconnect.state != RelayReconnect.WAITING) flags |= 128;
+            if (r.reconnect.state != RelayReconnect.NONE && r.reconnect.state != RelayReconnect.WAITING
+                    && !canReconnect(r, lobbyPlayerId)) {
+                flags |= 128;
+            }
             p[off++] = (byte) flags;
             writeIntTo(p, off, r.getProtocolVersion());
             off += 4;
@@ -1902,7 +1934,7 @@ public class ClientHandler {
             return;
         }
         if (room.match != null) {
-            room.match.disconnected(this, playerId, playerName);
+            room.match.disconnected(this, playerId);
             return;
         }
         if (isHost) {

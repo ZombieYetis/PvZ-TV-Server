@@ -11,15 +11,33 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 public class ServerIntegrationTest {
+    private enum Rejoin { IN_TURN, TOGETHER, RETRY, TIMEOUT, ONLY_SECOND_RETURNS, ABANDONED }
+
     @Test public void hostedVersus() throws Exception {
-        playHosted(false);
+        playHosted(Rejoin.IN_TURN);
     }
 
     @Test public void hostedTimeout() throws Exception {
-        playHosted(true);
+        playHosted(Rejoin.TIMEOUT);
     }
 
-    private void playHosted(boolean timeout) throws Exception {
+    @Test public void hostedBothReconnect() throws Exception {
+        playHosted(Rejoin.TOGETHER);
+    }
+
+    @Test public void hostedRetryAfterInterruptedJoin() throws Exception {
+        playHosted(Rejoin.RETRY);
+    }
+
+    @Test public void hostedOnlySecondReturns() throws Exception {
+        playHosted(Rejoin.ONLY_SECOND_RETURNS);
+    }
+
+    @Test public void hostedBothAbsent() throws Exception {
+        playHosted(Rejoin.ABANDONED);
+    }
+
+    private void playHosted(Rejoin scenario) throws Exception {
         org.junit.Assume.assumeTrue(HostedMatch.enabled());
         int base = availableBase();
         Path directory = Files.createTempDirectory(Path.of("target"), "hosted-").toAbsolutePath();
@@ -67,18 +85,11 @@ public class ServerIntegrationTest {
                 until(first, 39);
                 second.getOutputStream().write(new byte[]{1,4,11,0});
                 assertEquals(11, until(second, 2, 37, 39)[2]);
-                if (timeout) {
+                if (scenario == Rejoin.TIMEOUT) {
                     second.close();
                     assertEquals(RelayReconnect.WAITING, until(first, RelayReconnect.CONTROL)[3]);
-                    // Keep seat zero online until the real reconnect window expires.
-                    for (int i = 0; i < 5; i++) {
-                        Thread.sleep(10_000);
-                        first.getOutputStream().write(RelayReconnect.control(RelayReconnect.PING, 0, 0, 0, 0));
-                        assertEquals(RelayReconnect.PONG, until(first, RelayReconnect.CONTROL)[2]);
-                    }
-                    assertEquals(RelayReconnect.RESUME, until(first, RelayReconnect.CONTROL)[2]);
-                    assertEquals(0, until(first, 55)[2]);
-                } else {
+                    awaitForfeit(first, 0);
+                } else if (scenario == Rejoin.IN_TURN) {
                     try (Socket back0 = connect(base); Socket back1 = connect(base)) {
                         first.getOutputStream().write(new byte[]{52,3,1}); // pause
                         for (Socket player : List.of(first, second)) {
@@ -95,12 +106,20 @@ public class ServerIntegrationTest {
                             assertEquals(1, until(player, 55)[2]);
                         }
                     }
+                } else {
+                    first.close();
+                    second.close();
+                    reconnectBoth(base, room, worker, scenario);
                 }
                 try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db"));
                      var st = db.createStatement(); var rows = st.executeQuery("SELECT room_id,winner,settle_id FROM match_results")) {
+                    if (scenario == Rejoin.ABANDONED) {
+                        assertFalse(rows.next());
+                        return;
+                    }
                     assertTrue(rows.next());
                     assertEquals(room, rows.getInt(1));
-                    assertEquals(timeout ? "ZOMBIE" : "PLANT", rows.getString(2));
+                    assertEquals(scenario == Rejoin.TIMEOUT ? "ZOMBIE" : "PLANT", rows.getString(2));
                     assertTrue(rows.getString(3).startsWith("hosted-"));
                     assertFalse(rows.next());
                 }
@@ -114,17 +133,109 @@ public class ServerIntegrationTest {
         }
     }
 
+    private void awaitForfeit(Socket player, int winner) throws Exception {
+        player.setSoTimeout(20000);
+        for (int i = 0; i < 5; i++) {
+            Thread.sleep(10_000);
+            player.getOutputStream().write(RelayReconnect.control(RelayReconnect.PING, 0, 0, 0, 0));
+            assertEquals(RelayReconnect.PONG, until(player, RelayReconnect.CONTROL)[2]);
+        }
+        assertEquals(RelayReconnect.RESUME, until(player, RelayReconnect.CONTROL)[2]);
+        assertEquals(winner, until(player, 55)[2]);
+    }
+
+    private void reconnectBoth(int base, int room, ProcessHandle worker, Rejoin scenario) throws Exception {
+        try (Socket back1 = connect(base); Socket back0 = connect(base)) {
+            awaitPinned(back1, room, 1);
+            awaitPinned(back0, room, 0);
+            if (scenario == Rejoin.ABANDONED) {
+                worker.onExit().get(70, TimeUnit.SECONDS);
+                back0.getOutputStream().write(2);
+                assertEquals(0, frame(back0, 0x82)[0]);
+                return;
+            }
+            // Lobby identity is a sorting hint, not a way to claim a different seat.
+            joinHosted(back1, room, 2);
+            assertEquals(3, frame(back1, 0x91)[0]);
+            joinHosted(back1, room, 1);
+            byte[] result = frame(back1, 0x91);
+            if (scenario == Rejoin.ONLY_SECOND_RETURNS) {
+                restoreHosted(back1, null, 1, result);
+                awaitForfeit(back1, 1);
+                return;
+            }
+            // Seat zero remains pinned during seat one's handshake.
+            awaitPinned(back0, room, 0);
+            joinHosted(back0, room, 0);
+            if (scenario == Rejoin.RETRY) {
+                back0.getOutputStream().write(2); // Confirm the queued join was processed.
+                frame(back0, 0x82);
+                back1.close();
+                restoreHosted(back0, null, 0, frame(back0, 0x91));
+                try (Socket retry = connect(base)) {
+                    awaitPinned(retry, room, 1);
+                    joinHosted(retry, room, 1);
+                    restoreHosted(retry, back0, 1, frame(retry, 0x91));
+                    concedeAndCheck(back0, retry);
+                }
+            } else {
+                restoreHosted(back1, null, 1, result);
+                restoreHosted(back0, back1, 0, frame(back0, 0x91));
+                concedeAndCheck(back0, back1);
+            }
+        }
+    }
+
+    private void concedeAndCheck(Socket back0, Socket back1) throws IOException {
+        back0.getOutputStream().write(new byte[]{54,2});
+        for (Socket player : List.of(back0, back1)) {
+            assertEquals(1, until(player, 55)[2]);
+        }
+    }
+
     private void reconnectHosted(Socket old, Socket other, Socket back, int room, int seat) throws IOException {
         old.close();
         byte[] waiting = until(other, RelayReconnect.CONTROL);
         assertEquals(RelayReconnect.WAITING, waiting[3]);
+        joinHosted(back, room, seat);
+        restoreHosted(back, other, seat, frame(back, 0x91));
+    }
+
+    private void awaitPinned(Socket player, int room, int seat) throws Exception {
+        for (int attempt = 0; attempt < 30; attempt++) {
+            player.getOutputStream().write(ByteBuffer.allocate(17).put((byte) 0x14)
+                    .putLong(seat * 2L + 1).putLong(seat * 2L + 2).array());
+            ByteBuffer list = ByteBuffer.wrap(frame(player, 0x82));
+            if (list.get() == 1) {
+                assertEquals(room, list.getInt());
+                int flags = list.get() & 0xC0;
+                assertEquals(HostedMatch.VERSION, list.getInt());
+                int length = Byte.toUnsignedInt(list.get());
+                list.position(list.position() + length);
+                if (list.remaining() == 5) {
+                    assertEquals(64, flags);
+                    assertEquals(0x14, list.get());
+                    assertEquals(room, list.getInt());
+                    return;
+                }
+            }
+            Thread.sleep(100);
+        }
+        fail("Room not pinned for seat " + seat);
+    }
+
+    private void joinHosted(Socket back, int room, int seat) throws IOException {
         back.getOutputStream().write(ByteBuffer.allocate(25).put((byte) 0x12).putInt(room).putInt(HostedMatch.VERSION)
                 .putLong(seat * 2L + 1).putLong(seat * 2L + 2).array());
-        byte[] result = frame(back, 0x91);
+    }
+
+    private void restoreHosted(Socket back, Socket other, int seat, byte[] result) throws IOException {
         assertEquals(0, result[0]);
         int epoch = RelayReconnect.intAt(result, 5), transfer = RelayReconnect.intAt(result, 9);
-        assertArrayEquals(RelayReconnect.control(RelayReconnect.STATE, RelayReconnect.ATTACHING, epoch, transfer, 0),
-                until(other, RelayReconnect.CONTROL));
+        if (other != null) {
+            assertArrayEquals(RelayReconnect.control(RelayReconnect.STATE, RelayReconnect.ATTACHING, epoch, transfer, 0),
+                    until(other, RelayReconnect.CONTROL));
+        }
         back.getOutputStream().write(ByteBuffer.allocate(9).put((byte) 0x13).putInt(epoch).putInt(transfer).array());
         assertEquals(seat, frame(back, 0x92)[8]);
         byte[] begin = until(back, RelayReconnect.BEGIN);
@@ -145,6 +256,11 @@ public class ServerIntegrationTest {
         assertEquals(expected, count);
         assertEquals(RelayReconnect.intAt(begin, 18), hash);
         back.getOutputStream().write(RelayReconnect.control(RelayReconnect.LOADED, 0, epoch, transfer, 1));
+        if (other == null) {
+            assertArrayEquals(RelayReconnect.control(RelayReconnect.STATE, RelayReconnect.WAITING, epoch, transfer, 0),
+                    until(back, RelayReconnect.CONTROL));
+            return;
+        }
         for (Socket player : List.of(back, other)) {
             assertArrayEquals(RelayReconnect.control(RelayReconnect.RESUME, RelayReconnect.NONE, epoch, transfer, 0),
                     until(player, RelayReconnect.CONTROL));

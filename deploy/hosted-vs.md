@@ -56,10 +56,13 @@ rooms on a legacy relay, set SEXY_HOSTED_VS=0 in setup.env and restart.
   with its connection's seat. Only the engine sends public gameplay events,
   private input replies and the final record. Plant deaths use the existing
   authoritative death event; there is no continuous plant HP stream.
-- One disconnected player may rejoin a resumable board using the same player
-  identity within 60 seconds. The remaining player waits for snapshot restore.
-  During active play expiry counts as a concession. Both players leaving, or
-  loss of a nonresumable scene, can end the room without a result.
+- Either or both players can rejoin a resumable board using their original
+  identities. Both seats share 60 seconds from the first detected disconnect;
+  retries do not extend it. Each available seat is pinned in its player's lobby.
+  Simultaneous joins restore one snapshot at a time. The board remains frozen
+  until both seats are restored. During active play, if only one seat is back
+  at expiry the other concedes. With neither seat restored, the room closes
+  without a result. Nonresumable scenes cannot be recovered.
 - Each room runs one match (two-hour upper bound). The worker sends its result
   over its local channel before the winner notification. The public metrics
   endpoint rejects 3239 and reserved hosted- IDs regardless of the legacy
@@ -70,11 +73,12 @@ rooms on a legacy relay, set SEXY_HOSTED_VS=0 in setup.env and restart.
 With both variables set, run the following from the relay repository:
 
 ~~~powershell
-mvn '-Dtest=ServerIntegrationTest#hostedVersus+hostedTimeout' test
+mvn '-Dtest=ServerIntegrationTest#hosted*' test
 ~~~
 
 These tests launch the relay and the real game worker with two protocol clients.
-They exercise quick play, seat-private input, reconnect of each seat, a repeated
-concession, the real 60-second timeout, database results and process exit.
-Without the environment variables Maven skips these two tests. They do not
+They exercise quick play, seat-private input, individual and overlapping rejoins,
+lobby pinning, interrupted joins, repeated concession, real 60-second timeouts,
+database results and process exit. Without the environment variables Maven
+skips the hosted tests. They do not
 exercise graphical clients, prolonged gameplay, or load under concurrent rooms.

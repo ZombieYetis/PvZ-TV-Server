@@ -59,7 +59,7 @@ public class HostedMatchStartupTest {
             assertTrue(HostedMatch.start(expired, selector, "B"));
             assertFalse(HostedMatch.start(next, selector, "B"));
             HostedMatch removed = cancelled.match;
-            removed.disconnected(cancelled.getGuest(), null, "B");
+            removed.disconnected(cancelled.getGuest(), null);
             removed.finish("duplicate close");
             assertNull(cancelled.match);
             assertTrue(HostedMatch.start(next, selector, "B"));
