@@ -295,13 +295,30 @@ public class ServerIntegrationTest {
         }
     }
 
+    @Test public void acceptsPlayerHostedSettlementVersionsByDefault() throws Exception {
+        int base = availableBase();
+        Path directory = Files.createTempDirectory(Path.of("target"), "metrics-default-versions-").toAbsolutePath();
+        Process process = startServer(base, directory);
+        try {
+            awaitReady(base, process);
+            for (int version : List.of(3227, 3235, 3238)) {
+                assertEquals("OK", metrics(base,
+                        "SETTLE|default-" + version + "|1|PLANT_WIN|100||netplay_version=" + version + "\n"));
+            }
+            assertEquals("ERR", metrics(base, "SETTLE|external|1|PLANT_WIN|100||netplay_version=3239\n"));
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+    }
+
     @Test public void acceptsAdditionalExplicitlyConfiguredSettlementVersions() throws Exception {
         int base = availableBase();
         Path directory = Files.createTempDirectory(Path.of("target"), "metrics-version-allowlist-").toAbsolutePath();
         Process process = startServer(base, directory, "--metrics-versions=3229,3307");
         try {
             awaitReady(base, process);
-            for (int version : List.of(3227, 3229, 3307, 3228)) {
+            for (int version : List.of(3227, 3229, 3307, 3228, 3238)) {
                 assertEquals(version == 3229 || version == 3307 ? "OK" : "ERR", metrics(base,
                         "SETTLE|allowlist-" + version + "|1|PLANT_WIN|100||netplay_version=" + version + "\n"));
             }
