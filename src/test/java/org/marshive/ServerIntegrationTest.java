@@ -283,6 +283,52 @@ public class ServerIntegrationTest {
         throw new IOException("Missing event " + type);
     }
 
+    @Test public void dashboardCachesNormalizedFiltersUntilVisibleCommit() throws Exception {
+        int base = availableBase();
+        int port = base + 4000;
+        Path directory = Files.createTempDirectory(Path.of("target"), "dashboard-cache-").toAbsolutePath();
+        Process process = startServer(base, directory, "--metrics-versions=3229");
+        try {
+            awaitReady(base, process);
+            String first = "SETTLE|first|1|PLANT_WIN|100||plant_name=First&netplay_version=3229\n";
+            assertEquals("OK", metrics(base, first));
+            var endpoints = List.of("/api/versions", "/api/recent-matches", "/api/top-decks", "/api/card-stats");
+            for (String endpoint : endpoints) {
+                String body = cachedGet(port, endpoint, "MISS");
+                assertEquals(body, cachedGet(port, endpoint + "?mode=day&ban_mode=off&extra_packet=0&side=plant&netplay_version=all", "HIT"));
+            }
+            cachedGet(port, "/api/recent-matches?side=zombie&mode=NIGHT", "HIT");
+            cachedGet(port, "/api/recent-matches?netplay_version=3229", "MISS");
+            for (String filter : List.of("side=zombie", "mode=NIGHT", "extra_packet=on", "ban_mode=1", "netplay_version=3229")) {
+                cachedGet(port, "/api/card-stats?" + filter, "MISS");
+            }
+            assertEquals("OK_DUP", metrics(base, first));
+            assertEquals("OK", metrics(base, "SETTLE|hidden|2|PLANT_WIN|100||game_mode=SHUFFLE&netplay_version=3229\n"));
+            for (String endpoint : endpoints) {
+                cachedGet(port, endpoint, "HIT");
+            }
+            assertEquals("OK", metrics(base, first.replace("first", "second").replace("First", "Second")));
+            for (String endpoint : endpoints) {
+                String fresh = cachedGet(port, endpoint, "MISS");
+                assertEquals(fresh, cachedGet(port, endpoint, "HIT"));
+            }
+            assertTrue(httpGet(port, "/api/recent-matches").contains("Second"));
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+    }
+
+    private String cachedGet(int port, String path, String expected) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        connection.setConnectTimeout(1000);
+        connection.setReadTimeout(5000);
+        try (InputStream input = connection.getInputStream()) {
+            assertEquals(path, expected, connection.getHeaderField("X-Dashboard-Cache"));
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        } finally { connection.disconnect(); }
+    }
+
     @Test public void dashboardOnlySignalsCommittedVisibleSettlements() throws Exception {
         int base = availableBase();
         int port = base + 4000;

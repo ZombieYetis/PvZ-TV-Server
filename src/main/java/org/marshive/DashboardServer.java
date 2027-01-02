@@ -61,11 +61,11 @@ final class DashboardServer {
         server.createContext("/almanac/", new AlmanacHandler());
         server.createContext("/data/", new DataHandler());
         server.createContext("/", new IndexHandler());
-        server.createContext("/api/top-decks", new TopDecksHandler());
-        server.createContext("/api/card-stats", new CardStatsHandler());
-        server.createContext("/api/recent-matches", new RecentMatchesHandler());
+        server.createContext("/api/top-decks", StatsHandler.DECKS);
+        server.createContext("/api/card-stats", StatsHandler.CARDS);
+        server.createContext("/api/recent-matches", StatsHandler.RECENT);
         server.createContext("/api/seed-names", new SeedNamesHandler());
-        server.createContext("/api/versions", new VersionsHandler());
+        server.createContext("/api/versions", StatsHandler.VERSIONS);
         server.createContext("/api/stream", new StreamHandler());
         int workers = Math.max(4, Math.min(16, Runtime.getRuntime().availableProcessors()));
         server.setExecutor(new ThreadPoolExecutor(workers, workers, 0L, TimeUnit.MILLISECONDS,
@@ -249,39 +249,56 @@ final class DashboardServer {
         }
     }
 
-    private static final class TopDecksHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-                writeText(exchange, 405, "{\"error\":\"method_not_allowed\"}", "application/json; charset=utf-8");
-                return;
-            }
-            String rawQuery = exchange.getRequestURI().getRawQuery();
-            String side = normalizeSide(queryParam(rawQuery, "side"));
-            String extraPacket = normalizeBoolDefault(queryParam(rawQuery, "extra_packet"), false);
-            String banMode = normalizeBoolDefault(queryParam(rawQuery, "ban_mode"), false);
-            String modeFilter = normalizeMapFilter(queryParam(rawQuery, "mode"));
-            long version = readVersionFilter(exchange);
-            if (version < 0) return;
-            writeText(exchange, 200, queryTopDecksJson(side, extraPacket, banMode, modeFilter, version), "application/json; charset=utf-8");
-        }
-    }
+    private record StatsKey(StatsHandler endpoint, long version, String side, String extra, String ban, String mode) {}
 
-    private static final class CardStatsHandler implements HttpHandler {
+    private enum StatsHandler implements HttpHandler {
+        DECKS, CARDS, RECENT, VERSIONS;
+
+        private static final DashboardCache<StatsKey> CACHE =
+                new DashboardCache<>(MetricsStore::dashboardRevision, 64, 2 * 1024 * 1024);
+        private static final String JSON = "application/json; charset=utf-8";
+
         @Override
         public void handle(HttpExchange exchange) throws IOException {
             if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-                writeText(exchange, 405, "{\"error\":\"method_not_allowed\"}", "application/json; charset=utf-8");
+                writeText(exchange, 405, "{\"error\":\"method_not_allowed\"}", JSON);
                 return;
             }
-            String rawQuery = exchange.getRequestURI().getRawQuery();
-            String side = normalizeSide(queryParam(rawQuery, "side"));
-            String extraPacket = normalizeBoolDefault(queryParam(rawQuery, "extra_packet"), false);
-            String banMode = normalizeBoolDefault(queryParam(rawQuery, "ban_mode"), false);
-            String modeFilter = normalizeMapFilter(queryParam(rawQuery, "mode"));
-            long version = readVersionFilter(exchange);
-            if (version < 0) return;
-            writeText(exchange, 200, queryCardStatsJson(side, extraPacket, banMode, modeFilter, version), "application/json; charset=utf-8");
+            long version = this == VERSIONS ? 0 : readVersionFilter(exchange);
+            if (version < 0) {
+                return;
+            }
+            StatsKey key = keyFor(exchange.getRequestURI().getRawQuery(), version);
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            DashboardCache.Response response;
+            try {
+                response = CACHE.get(key, () -> switch (this) {
+                    case DECKS -> queryTopDecksJson(key.side(), key.extra(), key.ban(), key.mode(), version);
+                    case CARDS -> queryCardStatsJson(key.side(), key.extra(), key.ban(), key.mode(), version);
+                    case RECENT -> queryRecentMatchesJson(version);
+                    case VERSIONS -> queryVersionsJson();
+                });
+            } catch (SQLException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                String error = this == VERSIONS ? "versions_unavailable" : "stats_unavailable";
+                writeText(exchange, 503, "{\"error\":\"" + error + "\"}", JSON);
+                return;
+            }
+            exchange.getResponseHeaders().set("X-Dashboard-Revision", response.revision());
+            exchange.getResponseHeaders().set("X-Dashboard-Cache", response.source());
+            writeBytes(exchange, 200, response.body(), JSON);
+        }
+
+        private StatsKey keyFor(String query, long version) {
+            if (this == RECENT || this == VERSIONS) {
+                return new StatsKey(this, version, null, null, null, null);
+            }
+            return new StatsKey(this, version, normalizeSide(queryParam(query, "side")),
+                    normalizeBoolDefault(queryParam(query, "extra_packet"), false),
+                    normalizeBoolDefault(queryParam(query, "ban_mode"), false),
+                    normalizeMapFilter(queryParam(query, "mode")));
         }
     }
 
@@ -309,47 +326,23 @@ final class DashboardServer {
         }
     }
 
-    private static final class RecentMatchesHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-                writeText(exchange, 405, "{\"error\":\"method_not_allowed\"}", "application/json; charset=utf-8");
-                return;
-            }
-            long version = readVersionFilter(exchange);
-            if (version < 0) return;
-            writeText(exchange, 200, queryRecentMatchesJson(version), "application/json; charset=utf-8");
-        }
-    }
-
-    private static final class VersionsHandler implements HttpHandler {
-        @Override
-        public void handle(HttpExchange exchange) throws IOException {
-            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-                writeText(exchange, 405, "{\"error\":\"method_not_allowed\"}", "application/json; charset=utf-8");
-                return;
-            }
-            exchange.getResponseHeaders().set("Cache-Control", "no-store");
-            // Capture before the first query, so a concurrent commit can never be missed.
-            exchange.getResponseHeaders().set("X-Dashboard-Revision", MetricsStore.dashboardRevision());
-            String sql = "SELECT DISTINCT netplay_version FROM match_results "
-                    + "WHERE game_mode='NORMAL' AND netplay_version>0 ORDER BY netplay_version DESC LIMIT 2";
-            StringBuilder json = new StringBuilder("{\"items\":[");
-            try (Connection conn = DriverManager.getConnection(DB_URL);
-                 PreparedStatement ps = conn.prepareStatement(sql);
-                 ResultSet rs = ps.executeQuery()) {
-                boolean first = true;
-                while (rs.next()) {
-                    if (!first) json.append(',');
-                    first = false;
-                    json.append(rs.getLong("netplay_version"));
+    private static String queryVersionsJson() throws SQLException {
+        String sql = "SELECT DISTINCT netplay_version FROM match_results "
+                + "WHERE game_mode='NORMAL' AND netplay_version>0 ORDER BY netplay_version DESC LIMIT 2";
+        StringBuilder json = new StringBuilder("{\"items\":[");
+        try (Connection conn = DriverManager.getConnection(DB_URL);
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            boolean first = true;
+            while (rs.next()) {
+                if (!first) {
+                    json.append(',');
                 }
-            } catch (SQLException e) {
-                writeText(exchange, 503, "{\"error\":\"versions_unavailable\"}", "application/json; charset=utf-8");
-                return;
+                first = false;
+                json.append(rs.getLong("netplay_version"));
             }
-            writeText(exchange, 200, json.append("]}").toString(), "application/json; charset=utf-8");
         }
+        return json.append("]}").toString();
     }
 
     private static final class StreamHandler implements HttpHandler {
@@ -372,7 +365,7 @@ final class DashboardServer {
     }
 
     // Shuffle and classic settlements are retained in the database, but never displayed here.
-    private static String queryTopDecksJson(String side, String extraPacket, String banMode, String modeFilter, long version) {
+    private static String queryTopDecksJson(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
         int totalPlays = queryTotalDeckMatchesByFilter(side, extraPacket, banMode, modeFilter, version);
         final String sql =
                 "WITH scoped AS (" +
@@ -420,14 +413,12 @@ final class DashboardServer {
                             .append("\"win_rate\":").append(formatNum(rs.getDouble("win_rate"))).append('}');
                 }
             }
-        } catch (Exception e) {
-            return "{\"items\":[],\"error\":\"" + jsonEscape(e.getMessage()) + "\"}";
         }
         sb.append("],\"total_plays\":").append(totalPlays).append("}");
         return sb.toString();
     }
 
-    private static CoreNames coreNameFromUsage(Connection conn, String side, String deckIds, String extraPacket, String banMode, String modeFilter, long version) {
+    private static CoreNames coreNameFromUsage(Connection conn, String side, String deckIds, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
         List<Card> candidates = deckCoreCandidates(deckIds, side);
         if (candidates.isEmpty())
             return new CoreNames(coreNameForSide(deckIds, true, side), coreNameForSide(deckIds, false, side));
@@ -463,7 +454,6 @@ final class DashboardServer {
                     if (picked.size() == 2) break;
                 }
             }
-        } catch (SQLException ignored) {
         }
         if (picked.isEmpty()) {
             picked.addAll(candidates);
@@ -483,7 +473,7 @@ final class DashboardServer {
         return new CoreNames(aZh + bZh, aEn + bEn);
     }
 
-    private static String queryCardStatsJson(String side, String extraPacket, String banMode, String modeFilter, long version) {
+    private static String queryCardStatsJson(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
         final String sql =
                 "WITH scoped AS (" +
                         "  SELECT e.match_id, e.card_category, e.card_id, e.side, e.event_type, r.winner " +
@@ -547,14 +537,12 @@ final class DashboardServer {
                     appendCardImage(sb, card).append('}');
                 }
             }
-        } catch (Exception e) {
-            return "{\"items\":[],\"error\":\"" + jsonEscape(e.getMessage()) + "\"}";
         }
         sb.append("]}");
         return sb.toString();
     }
 
-    private static String queryRecentMatchesJson(long version) {
+    private static String queryRecentMatchesJson(long version) throws SQLException {
         final String sql = "SELECT finished_at, winner, plant_name, zombie_name, duration_text FROM match_results r "
                 + "WHERE game_mode='NORMAL'" + versionCondition(version) + " ORDER BY id DESC LIMIT 20";
         StringBuilder sb = new StringBuilder();
@@ -574,8 +562,6 @@ final class DashboardServer {
                             .append("\"duration\":\"").append(jsonEscape(rs.getString("duration_text"))).append("\"}");
                 }
             }
-        } catch (Exception e) {
-            return "{\"items\":[],\"error\":\"" + jsonEscape(e.getMessage()) + "\"}";
         }
         sb.append("]}");
         return sb.toString();
@@ -775,7 +761,7 @@ final class DashboardServer {
         }
     }
 
-    private static int queryTotalDeckMatchesByFilter(String side, String extraPacket, String banMode, String modeFilter, long version) {
+    private static int queryTotalDeckMatchesByFilter(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
         final String sql = "SELECT COUNT(*) AS c FROM match_decks d JOIN match_results r ON r.id=d.match_id WHERE d.side=? AND r.extra_packet=? AND r.game_mode='NORMAL' AND r.ban_mode=? AND r.bg=? AND d.deck_ids<>''"
                 + versionCondition(version);
         try (Connection conn = DriverManager.getConnection(DB_URL);
@@ -788,7 +774,6 @@ final class DashboardServer {
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) return rs.getInt("c");
             }
-        } catch (Exception ignored) {
         }
         return 0;
     }
@@ -809,7 +794,10 @@ final class DashboardServer {
     }
 
     private static void writeText(HttpExchange ex, int code, String body, String contentType) throws IOException {
-        byte[] data = body.getBytes(StandardCharsets.UTF_8);
+        writeBytes(ex, code, body.getBytes(StandardCharsets.UTF_8), contentType);
+    }
+
+    private static void writeBytes(HttpExchange ex, int code, byte[] data, String contentType) throws IOException {
         ex.getResponseHeaders().set("Content-Type", contentType);
         ex.sendResponseHeaders(code, data.length);
         try (OutputStream os = ex.getResponseBody()) {
