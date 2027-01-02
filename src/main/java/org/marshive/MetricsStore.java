@@ -19,10 +19,14 @@ final class MetricsStore {
     private static final String UTC_NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 
     private static Connection conn;
-    private static boolean initialized = false;
+    private static volatile boolean initialized = false;
     // A new process or a completed schema repair must also invalidate open pages.
     private static final String DASHBOARD_EPOCH = UUID.randomUUID().toString();
     private static volatile String dashboardRevision = DASHBOARD_EPOCH + "-init";
+
+    static boolean schemaReady() {
+        return initialized;
+    }
 
     static String dashboardRevision() {
         return dashboardRevision;

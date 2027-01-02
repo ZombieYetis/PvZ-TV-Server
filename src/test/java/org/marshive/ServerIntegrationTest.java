@@ -322,6 +322,66 @@ public class ServerIntegrationTest {
         }
     }
 
+    @Test public void dashboardCardStatsAdvanceOnlyAfterCompleteBatches() throws Exception {
+        int base = availableBase();
+        int port = base + 4000;
+        Path directory = Files.createTempDirectory(Path.of("target"), "dashboard-cards-").toAbsolutePath();
+        String path = "/api/card-stats?side=ZOMBIE&mode=DAY";
+        String selected = path + "&netplay_version=3235";
+        String all;
+        Process process = startServer(base, directory, "--metrics-versions=3229,3235");
+        try {
+            awaitReady(base, process);
+            String meta = "|bg=0&addon_ban=0&addon_ep=0&netplay_version=3235\n";
+            assertEquals("OK", metrics(base, "SETTLE|empty|1|PLANT_WIN|100|0,P,K,0" + meta));
+            assertEquals("{\"items\":[]}", cachedGet(port, path, "MISS"));
+            assertEquals("{\"items\":[]}", cachedGet(port, selected, "MISS"));
+            // Same numeric ID in different categories, with duplicate picks and equal win rates.
+            String first = "SETTLE|same-id|2|ZOMBIE_WIN|100|0,Z,K,8192;1,Z,K,4096;2,Z,K,8192" + meta;
+            assertEquals("OK", metrics(base, first));
+            String initial = cachedGet(port, path, "MISS");
+            assertEquals(initial, cachedGet(port, selected, "MISS"));
+            String special = "\"card_category\":\"SPECIAL\",\"card_id\":0,\"picked\":1,\"banned\":0,\"won\":1";
+            String zombie = "\"card_category\":\"ZOMBIE\",\"card_id\":0,\"picked\":1,\"banned\":0,\"won\":1";
+            assertTrue(initial, initial.contains(special) && initial.indexOf(special) < initial.indexOf(zombie));
+            assertEquals("OK_DUP", metrics(base, first));
+            assertEquals("OK", metrics(base, "SETTLE|older|3|PLANT_WIN|100|0,Z,B,61;1,Z,B,61"
+                    + meta.replace("3235", "3229")));
+            assertEquals(initial, cachedGet(port, selected, "MISS"));
+            assertEquals("OK", metrics(base, "SETTLE|loss|4|PLANT_WIN|100|0,Z,K,4096;1,Z,B,4096" + meta));
+            all = cachedGet(port, path, "MISS");
+            assertTrue(all, all.contains("\"picked\":2,\"banned\":2,\"won\":1,\"win_rate\":0.500000,"
+                    + "\"pick_rate\":0.666667,\"ban_rate\":0.666667,\"target_rate\":1.000000"));
+            assertTrue(all, all.contains(zombie));
+            String filtered = cachedGet(port, selected, "MISS");
+            assertTrue(filtered, filtered.contains("\"picked\":2,\"banned\":1,\"won\":1,\"win_rate\":0.500000,"
+                    + "\"pick_rate\":1.000000,\"ban_rate\":0.500000,\"target_rate\":0.500000"));
+
+            // A bad category after a valid event must not leave a half-counted batch on retry.
+            assertEquals("OK", metrics(base, "SETTLE|retry|5|ZOMBIE_WIN|100|0,Z,K,8192;1,Z,K,4096" + meta));
+            try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db"));
+                 var st = db.createStatement()) {
+                String retry = " WHERE match_id=(SELECT id FROM match_results WHERE settle_id='retry') AND seq=0";
+                assertEquals(1, st.executeUpdate("UPDATE match_card_events SET card_category='ZZ_INVALID'" + retry));
+                assertHttpStatus(port, path, 503);
+                assertEquals(1, st.executeUpdate("UPDATE match_card_events SET card_category='ZOMBIE'" + retry));
+            }
+            all = cachedGet(port, path, "MISS");
+            assertTrue(all, all.contains("\"picked\":3,\"banned\":2,\"won\":2,\"win_rate\":0.666667"));
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+        process = startServer(base, directory, "--metrics-versions=3229,3235");
+        try {
+            awaitReady(base, process);
+            assertEquals(all, cachedGet(port, path, "MISS"));
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+    }
+
     @Test public void dashboardCachesNormalizedFiltersUntilVisibleCommit() throws Exception {
         int base = availableBase();
         int port = base + 4000;

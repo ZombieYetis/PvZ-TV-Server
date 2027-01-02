@@ -18,6 +18,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import org.marshive.SeedTypeNames.Card;
 import org.marshive.SeedTypeNames.Category;
 import java.util.List;
@@ -468,69 +469,56 @@ final class DashboardServer {
         return new CoreNames(aZh + bZh, aEn + bEn);
     }
 
+    private static final int MAX_CARD_FILTERS = 32;
+    private static final LinkedHashMap<StatsKey, DashboardCardStats> CARD_STATS = new LinkedHashMap<>(32, 0.75f, true);
+
     private static String queryCardStatsJson(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
-        // The denominator includes ban-only matches but not matches with no events for this side.
-        // Materialize only the filtered matches, not the much larger event list.
-        final String sql = """
-                WITH matches AS MATERIALIZED (
-                    SELECT r.id, r.winner=?1 AS won FROM match_results r
-                    WHERE r.extra_packet=? AND r.game_mode='NORMAL' AND r.ban_mode=? AND r.bg=? %s
-                      AND EXISTS (SELECT 1 FROM match_card_events e WHERE e.match_id=r.id AND e.side=?1)
-                ), agg AS (
-                    SELECT e.card_category, e.card_id,
-                           COUNT(DISTINCT CASE WHEN e.event_type='PICK' THEN m.id END) AS picked,
-                           COUNT(DISTINCT CASE WHEN e.event_type='BAN' THEN m.id END) AS banned,
-                           COUNT(DISTINCT CASE WHEN e.event_type='PICK' AND m.won THEN m.id END) AS won
-                    FROM matches m CROSS JOIN match_card_events e ON e.match_id=m.id AND e.side=?1
-                    GROUP BY e.card_category, e.card_id
-                ), totals AS (
-                    SELECT COUNT(*) AS total_matches FROM matches
-                )
-                SELECT card_category, card_id, picked, banned, won,
-                       CASE WHEN picked>0 THEN 1.0*won/picked ELSE 0 END AS win_rate,
-                       1.0*picked/total_matches AS pick_rate, 1.0*banned/total_matches AS ban_rate,
-                       CASE WHEN picked>0 THEN 1.0*banned/picked ELSE 0 END AS target_rate
-                FROM agg CROSS JOIN totals WHERE picked+banned>0
-                ORDER BY win_rate DESC, pick_rate DESC, ban_rate DESC, target_rate DESC, card_category, card_id
-                LIMIT 4096
-                """.formatted(versionCondition(version));
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("{\"items\":[");
-        boolean first = true;
-        try (Connection conn = DriverManager.getConnection(DB_URL);
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, side);
-            ps.setString(2, extraPacket);
-            ps.setString(3, banMode);
-            ps.setString(4, modeFilter);
-            if (version > 0) {
-                ps.setLong(5, version);
-            }
-
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    if (!first) {
-                        sb.append(',');
-                    }
-                    first = false;
-                    Card card = readCard(rs);
-                    appendCardIdentity(sb.append('{'), card).append(',')
-                            .append("\"picked\":").append(rs.getInt("picked")).append(',')
-                            .append("\"banned\":").append(rs.getInt("banned")).append(',')
-                            .append("\"won\":").append(rs.getInt("won")).append(',')
-                            .append("\"win_rate\":").append(formatNum(rs.getDouble("win_rate"))).append(',')
-                            .append("\"pick_rate\":").append(formatNum(rs.getDouble("pick_rate"))).append(',')
-                            .append("\"ban_rate\":").append(formatNum(rs.getDouble("ban_rate"))).append(',')
-                            .append("\"target_rate\":").append(formatNum(rs.getDouble("target_rate"))).append(',')
-                            .append("\"seed_en\":\"").append(jsonEscape(card.name())).append("\",")
-                            .append("\"seed_zh\":\"").append(jsonEscape(card.zhName())).append('"');
-                    appendCardImage(sb, card).append('}');
-                }
+        StatsKey key = new StatsKey(StatsHandler.CARDS, version, side, extraPacket, banMode, modeFilter);
+        DashboardCardStats stats;
+        synchronized (CARD_STATS) {
+            // Don't retain a snapshot read before historical migrations have committed.
+            stats = MetricsStore.schemaReady()
+                    ? CARD_STATS.computeIfAbsent(key, ignored -> new DashboardCardStats())
+                    : new DashboardCardStats();
+            if (CARD_STATS.size() > MAX_CARD_FILTERS) {
+                CARD_STATS.remove(CARD_STATS.keySet().iterator().next());
             }
         }
-        sb.append("]}");
-        return sb.toString();
+        // Successive revisions for the same filter may overlap during a long first load.
+        synchronized (stats) {
+            try (Connection conn = DriverManager.getConnection(DB_URL)) {
+                stats.advance(conn, side, extraPacket, banMode, modeFilter, version);
+            } catch (SQLException | RuntimeException e) {
+                stats.reset();
+                throw e;
+            }
+            return cardStatsJson(stats);
+        }
+    }
+
+    private static String cardStatsJson(DashboardCardStats stats) {
+        List<DashboardCardStats.CardTotals> rows = stats.ranked();
+        int matches = stats.matches();
+        StringBuilder sb = new StringBuilder("{\"items\":[");
+        for (int i = 0; i < Math.min(rows.size(), 4096); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            DashboardCardStats.CardTotals row = rows.get(i);
+            Card card = row.card;
+            appendCardIdentity(sb.append('{'), card)
+                    .append(",\"picked\":").append(row.picked)
+                    .append(",\"banned\":").append(row.banned)
+                    .append(",\"won\":").append(row.won)
+                    .append(",\"win_rate\":").append(formatNum(row.winRate()))
+                    .append(",\"pick_rate\":").append(formatNum((double) row.picked / matches))
+                    .append(",\"ban_rate\":").append(formatNum((double) row.banned / matches))
+                    .append(",\"target_rate\":").append(formatNum(row.picked == 0 ? 0 : (double) row.banned / row.picked))
+                    .append(",\"seed_en\":\"").append(jsonEscape(card.name())).append('\"')
+                    .append(",\"seed_zh\":\"").append(jsonEscape(card.zhName())).append('\"');
+            appendCardImage(sb, card).append('}');
+        }
+        return sb.append("]}").toString();
     }
 
     private static String queryRecentMatchesJson(long version) throws SQLException {
