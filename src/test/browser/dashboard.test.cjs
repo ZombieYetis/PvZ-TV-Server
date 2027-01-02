@@ -47,14 +47,16 @@ async function dashboard(t, { delayDecks = false, mixedProducers = false, emptyM
       return original.call(this, text, ...args);
     };
     window.EventSource = class extends EventTarget {
-      constructor() { super(); window.testEvents = this; }
+      constructor(url) { super(); this.url = url; window.testEvents = this; }
     };
   });
   await page.route('http://dashboard.test/**', async route => {
     const url = new URL(route.request().url());
     let payload;
     if (url.pathname === '/api/seed-names') payload = { items: names };
-    else if (url.pathname === '/api/versions') payload = { items: [3215, 3214] };
+    else if (url.pathname === '/api/versions') return route.fulfill({
+      headers: { 'X-Dashboard-Revision': 'initial' }, json: { items: [3215, 3214] }
+    });
     else if (url.pathname === '/api/top-decks') {
       if (delayDecks) await gate;
       const zombie = url.searchParams.get('side') === 'ZOMBIE';
@@ -100,6 +102,34 @@ async function waitForDecks(page, total) {
     return canvas.getContext('2d').getImageData(Math.floor(width / 2), Math.floor(height * .12), 1, 1).data[3] > 0;
   }));
 }
+
+test('live updates skip applied revisions and retry failed snapshots', { timeout: 15000 }, async t => {
+  const { page, requestedMaps } = await dashboard(t);
+  await waitForDecks(page, 114);
+  assert.equal(await page.evaluate(() => window.testEvents.url), '/api/stream?since=initial');
+  await page.clock.install();
+  let versions = 0;
+  await page.route('**/api/versions', route => {
+    versions++;
+    return route.fulfill({ headers: { 'X-Dashboard-Revision': 'next' }, json: { items: [3215, 3214] } });
+  });
+  const notify = id => page.evaluate(lastEventId => {
+    window.testEvents.dispatchEvent(new MessageEvent('settle', { lastEventId }));
+  }, id);
+  await page.route('**/api/top-decks?*', route => route.fulfill({ status: 503 }), { times: 1 });
+  await notify('initial');
+  await notify('next');
+  await page.waitForSelector('.deck-empty');
+  assert.equal(versions, 1);
+  await page.clock.fastForward(15001);
+  await waitForDecks(page, 114);
+  assert.equal(versions, 2);
+  await notify('next');
+  await page.clock.fastForward(30001);
+  await page.waitForLoadState('networkidle');
+  assert.equal(versions, 2);
+  assert.equal(requestedMaps.length, 6);
+});
 
 test('delayed first response paints the chart without resizing', { timeout: 15000 }, async t => {
   const { page, release } = await dashboard(t, { delayDecks: true });

@@ -330,6 +330,8 @@ final class DashboardServer {
                 return;
             }
             exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            // Capture before the first query, so a concurrent commit can never be missed.
+            exchange.getResponseHeaders().set("X-Dashboard-Revision", MetricsStore.dashboardRevision());
             String sql = "SELECT DISTINCT netplay_version FROM match_results "
                     + "WHERE game_mode='NORMAL' AND netplay_version>0 ORDER BY netplay_version DESC LIMIT 2";
             StringBuilder json = new StringBuilder("{\"items\":[");
@@ -357,10 +359,15 @@ final class DashboardServer {
                 writeText(exchange, 405, "Method Not Allowed", "text/plain; charset=utf-8");
                 return;
             }
-            exchange.getResponseHeaders().set("Cache-Control", "no-cache");
-            // EventSource reconnects after 15 s. No retained streams or writes on metrics threads.
-            writeText(exchange, 200, "retry: 15000\nevent: settle\ndata: 1\n\n",
-                    "text/event-stream; charset=utf-8");
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            // On reconnect the browser's cursor supersedes the initial page snapshot.
+            String since = exchange.getRequestHeaders().getFirst("Last-Event-ID");
+            if (since == null || since.isEmpty()) {
+                since = queryParam(exchange.getRequestURI().getRawQuery(), "since");
+            }
+            String revision = MetricsStore.dashboardRevision();
+            String event = revision.equals(since) ? "" : "id: " + revision + "\nevent: settle\ndata: 1\n";
+            writeText(exchange, 200, "retry: 15000\n" + event + "\n", "text/event-stream; charset=utf-8");
         }
     }
 

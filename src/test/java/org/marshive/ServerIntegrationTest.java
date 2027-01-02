@@ -283,6 +283,58 @@ public class ServerIntegrationTest {
         throw new IOException("Missing event " + type);
     }
 
+    @Test public void dashboardOnlySignalsCommittedVisibleSettlements() throws Exception {
+        int base = availableBase();
+        int port = base + 4000;
+        Path directory = Files.createTempDirectory(Path.of("target"), "dashboard-").toAbsolutePath();
+        Process process = startServer(base, directory, "--metrics-versions=3229");
+        try {
+            awaitReady(base, process);
+            String first = "SETTLE|first|1|PLANT_WIN|100||netplay_version=3229\n";
+            assertEquals("OK", metrics(base, first));
+            String revision = dashboardRevision(port);
+            String stream = "/api/stream?since=" + revision;
+            String idle = "retry: 15000\n\n";
+            assertEquals(idle, httpGet(port, stream));
+            assertEquals("OK_DUP", metrics(base, first));
+            for (String mode : List.of("CLASSIC", "SHUFFLE")) {
+                assertEquals("OK", metrics(base, "SETTLE|" + mode + "|2|PLANT_WIN|100||game_mode=" + mode + "&netplay_version=3229\n"));
+            }
+            try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("data/pvz_metrics.db"));
+                 var st = db.createStatement()) {
+                st.execute("CREATE TRIGGER fail_event BEFORE INSERT ON match_card_events BEGIN SELECT RAISE(ABORT,'rollback'); END");
+                assertEquals("ERR", metrics(base, "SETTLE|failed|3|PLANT_WIN|100|0,P,K,0|netplay_version=3229\n"));
+            }
+            assertEquals(idle, httpGet(port, stream));
+            assertEquals(revision, dashboardRevision(port));
+
+            // Multiple commits during a disconnect collapse into one notification.
+            assertEquals("OK", metrics(base, first.replace("first", "second")));
+            assertEquals("OK", metrics(base, first.replace("first", "third")));
+            String latest = dashboardRevision(port);
+            assertNotEquals(revision, latest);
+            String update = "retry: 15000\nid: " + latest + "\nevent: settle\ndata: 1\n\n";
+            assertEquals(update, httpGet(port, stream));
+            assertEquals(idle, httpGet(port, stream, latest));
+            assertEquals(update, httpGet(port, "/api/stream?since=" + latest, "previous-server"));
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+    }
+
+    private String dashboardRevision(int port) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/api/versions").openConnection();
+        connection.setConnectTimeout(1000);
+        connection.setReadTimeout(5000);
+        try {
+            assertEquals(200, connection.getResponseCode());
+            String revision = connection.getHeaderField("X-Dashboard-Revision");
+            assertNotNull(revision);
+            return revision;
+        } finally { connection.disconnect(); }
+    }
+
     @Test public void serverSurvivesMalformedTrafficAndStillRelaysGames() throws Exception {
         int base = availableBase();
         Path directory = Files.createTempDirectory(Path.of("target"), "server-integration-").toAbsolutePath();
@@ -1285,7 +1337,12 @@ public class ServerIntegrationTest {
     }
 
     private String httpGet(int port, String path) throws IOException {
+        return httpGet(port, path, null);
+    }
+
+    private String httpGet(int port, String path, String lastEventId) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (lastEventId != null) connection.setRequestProperty("Last-Event-ID", lastEventId);
         connection.setConnectTimeout(1000);
         connection.setReadTimeout(5000);
         try (InputStream input = connection.getInputStream()) {

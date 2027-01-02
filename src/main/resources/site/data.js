@@ -228,9 +228,12 @@
     }
   }
 
-  async function loadVersions() {
+  async function loadVersions(request) {
     try {
-      const payload = await json("/api/versions");
+      const response = await fetch("/api/versions", { cache: "no-store" });
+      if (!response.ok) return null;
+      const payload = await response.json();
+      if (request !== state.request) return null;
       const select = $("#versionSel");
       const values = Array.isArray(payload.items) ? payload.items.map(String) : [];
       select.replaceChildren();
@@ -246,12 +249,33 @@
       });
       if (state.version !== "all" && !values.includes(state.version)) state.version = "all";
       select.value = state.version;
-    } catch (_) {}
+      return response.headers.get("X-Dashboard-Revision") || "";
+    } catch (_) { return null; }
+  }
+
+  let events;
+  let appliedRevision;
+  let retryTimer;
+  function watchSettlements(revision) {
+    if (!window.EventSource || events) return;
+    const since = revision ? "?since=" + encodeURIComponent(revision) : "";
+    events = new EventSource("/api/stream" + since);
+    events.addEventListener("settle", event => {
+      if (!event.lastEventId || event.lastEventId !== appliedRevision) refresh();
+    });
+    events.onerror = () => {
+      // Normal EOF reconnects automatically. A fatal HTTP error closes the source.
+      if (events.readyState === EventSource.CLOSED) {
+        events = null;
+        setTimeout(() => watchSettlements(appliedRevision), 15000);
+      }
+    };
   }
 
   async function refresh() {
+    clearTimeout(retryTimer);
     const request = ++state.request;
-    await loadVersions();
+    const revision = await loadVersions(request);
     if (request !== state.request) return;
     const params = parameters();
     const query = params.toString();
@@ -262,6 +286,13 @@
       json(`/api/recent-matches?${recentQuery}`)
     ]);
     if (request !== state.request) return;
+    // EventSource acknowledges delivery even if a subsequent statistics query fails.
+    if (revision === null || result.some(item => item.status === "rejected" || item.value.error)) {
+      retryTimer = setTimeout(refresh, 15000);
+    } else {
+      appliedRevision = revision;
+      watchSettlements(revision);
+    }
     const decks = result[0].status === "fulfilled" ? result[0].value : { items: [], total_plays: 0 };
     state.decks = decks.items || [];
     state.activeDeck = "";
@@ -351,8 +382,4 @@
     for (const item of payload.items || []) state.cards.set(cardKey(item), item);
     return refresh();
   }).catch(refresh);
-  if (window.EventSource) {
-    const events = new EventSource("/api/stream");
-    events.addEventListener("settle", () => refresh());
-  }
 })();

@@ -9,6 +9,7 @@ import java.sql.Statement;
 import java.sql.ResultSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import org.marshive.SeedTypeNames.Card;
 
 final class MetricsStore {
@@ -19,6 +20,13 @@ final class MetricsStore {
 
     private static Connection conn;
     private static boolean initialized = false;
+    // A new process or a completed schema repair must also invalidate open pages.
+    private static final String DASHBOARD_EPOCH = UUID.randomUUID().toString();
+    private static volatile String dashboardRevision = DASHBOARD_EPOCH + "-init";
+
+    static String dashboardRevision() {
+        return dashboardRevision;
+    }
 
     private MetricsStore() {
     }
@@ -61,6 +69,9 @@ final class MetricsStore {
                 insertCardUsage(matchId, meta == null ? null : meta.usages);
                 upsertCardStatsFromEvents(events, plantWin);
                 conn.commit();
+                if (meta == null || "NORMAL".equals(meta.gameMode)) {
+                    dashboardRevision = DASHBOARD_EPOCH + "-" + matchId;
+                }
                 return RecordResult.OK;
             } catch (SQLException e) {
                 try {
@@ -239,6 +250,7 @@ final class MetricsStore {
                 conn.setAutoCommit(true);
             }
             initialized = true;
+            dashboardRevision = DASHBOARD_EPOCH + "-0";
             return true;
         } catch (SQLException | RuntimeException e) {
             if (conn != null) try { conn.close(); } catch (SQLException ignored) {}
