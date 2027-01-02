@@ -322,6 +322,69 @@ public class ServerIntegrationTest {
         }
     }
 
+    @Test public void dashboardDeckStatsPromoteAndRecountReturningDecks() throws Exception {
+        int base = availableBase();
+        int port = base + 4000;
+        Path directory = Files.createTempDirectory(Path.of("target"), "dashboard-decks-").toAbsolutePath();
+        String path = "/api/top-decks?side=PLANT&mode=DAY";
+        String selected = path + "&netplay_version=3229";
+        String picks = "|100|0,P,K,0;1,P,K,1;2,P,K,2;3,P,K,3;4,P,K,";
+        String meta = "|bg=0&addon_ban=0&addon_ep=0&netplay_version=3229&plant_use=";
+        String outsider = "PLANT:0|PLANT:1|PLANT:2|PLANT:3|PLANT:14\"";
+        Process process = startServer(base, directory, "--metrics-versions=3229,3235");
+        try {
+            awaitReady(base, process);
+            for (int id = 4; id < 14; id++) {
+                assertEquals("OK", metrics(base, "SETTLE|seed-" + id + "|1|PLANT_WIN" + picks + id + meta + "0:3\n"));
+            }
+            assertEquals("OK", metrics(base, "SETTLE|outside|1|ZOMBIE_WIN" + picks + 14 + meta + "3:40,1:500,7:999\n"));
+            String initial = cachedGet(port, selected, "MISS");
+            assertFalse(initial, initial.contains(outsider));
+            assertTrue(initial, initial.endsWith("\"total_plays\":11}"));
+            assertEquals(initial, cachedGet(port, path, "MISS"));
+            assertEquals("OK", metrics(base, "SETTLE|other-version|1|PLANT_WIN" + picks + 14
+                    + meta.replace("3229", "3235") + "0:200\n"));
+            assertEquals(initial, cachedGet(port, selected, "MISS"));
+            assertTrue(cachedGet(port, path, "MISS").contains("\"core_en\":\"PEASHOOTERWALL_NUT\""));
+
+            String rising = "SETTLE|rising|1|PLANT_WIN" + picks + 14 + meta + "2:30\n";
+            assertEquals("OK", metrics(base, rising));
+            String promoted = cachedGet(port, selected, "MISS");
+            assertTrue(promoted, promoted.contains(outsider));
+            assertTrue(promoted, promoted.contains("\"core_en\":\"WALL_NUTCHERRY_BOMB\",\"plays\":2,\"wins\":1"));
+            assertEquals("OK_DUP", metrics(base, rising));
+            assertEquals(promoted, cachedGet(port, selected, "HIT"));
+
+            // A second batch changes both the core order and the win rate of the current leader.
+            assertEquals("OK", metrics(base, "SETTLE|tie|1|ZOMBIE_WIN" + picks + 14 + meta + "2:10\n"));
+            String tied = cachedGet(port, selected, "MISS");
+            assertTrue(tied, tied.contains("\"core_en\":\"CHERRY_BOMBWALL_NUT\",\"plays\":3,\"wins\":1,\"win_rate\":0.333333"));
+            assertTrue(tied, tied.endsWith("\"total_plays\":13}"));
+            // The last deck by lexical tie-break lost its spot. Its earlier usage must still count.
+            String returning = "PLANT:0|PLANT:1|PLANT:2|PLANT:3|PLANT:9\"";
+            assertFalse(tied, tied.contains(returning));
+            assertEquals("OK", metrics(base, "SETTLE|returning|1|PLANT_WIN" + picks + 9 + meta + "2:2\n"));
+            String returned = cachedGet(port, selected, "MISS");
+            assertTrue(returned, returned.contains(returning));
+            assertTrue(returned, returned.contains("\"core_en\":\"PEASHOOTERCHERRY_BOMB\",\"plays\":2,\"wins\":2"));
+            // Force eviction and verify that a cold read of exactly the same data agrees.
+            for (int i = 1; i <= 65; i++) {
+                httpGet(port, path + "&netplay_version=" + i);
+            }
+            assertEquals(returned, cachedGet(port, selected, "MISS"));
+            // A large backlog falls back to a complete ranking, including every unranked play.
+            for (int id = 4; id < 37; id++) {
+                assertEquals("OK", metrics(base, "SETTLE|bulk-" + id + "|1|PLANT_WIN" + picks + id + meta + "0:1\n"));
+            }
+            String bulk = cachedGet(port, selected, "MISS");
+            assertTrue(bulk, bulk.endsWith("\"total_plays\":47}"));
+            assertTrue(bulk, bulk.contains("\"plays\":4,\"wins\":2"));
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+    }
+
     @Test public void dashboardCardStatsAdvanceOnlyAfterCompleteBatches() throws Exception {
         int base = availableBase();
         int port = base + 4000;

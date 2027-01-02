@@ -29,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.zip.GZIPOutputStream;
 
 final class DashboardServer {
@@ -365,82 +366,58 @@ final class DashboardServer {
         }
     }
 
-    // Shuffle and classic settlements are retained in the database, but never displayed here.
+    private static final int MAX_FILTERS_PER_ENDPOINT = 32;
+    private static final LinkedHashMap<StatsKey, DashboardDeckStats> DECK_STATS = new LinkedHashMap<>(32, 0.75f, true);
+    private static final LinkedHashMap<StatsKey, DashboardCardStats> CARD_STATS = new LinkedHashMap<>(32, 0.75f, true);
+
+    private static <T> T statsFor(LinkedHashMap<StatsKey, T> cache, StatsKey key, Supplier<T> create) {
+        // Don't retain a snapshot read before historical migrations have committed.
+        if (!MetricsStore.schemaReady()) {
+            return create.get();
+        }
+        synchronized (cache) {
+            T stats = cache.computeIfAbsent(key, ignored -> create.get());
+            if (cache.size() > MAX_FILTERS_PER_ENDPOINT) {
+                cache.remove(cache.keySet().iterator().next());
+            }
+            return stats;
+        }
+    }
+
     private static String queryTopDecksJson(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
-        // Filter once. CROSS JOIN keeps the selective results scan before the per-match index lookup.
-        // Only the top ten decks need usage totals; a missing usage row still gets a fallback core.
-        final String sql = """
-                WITH scoped AS MATERIALIZED (
-                    SELECT r.id AS match_id, d.deck_ids, r.winner = d.side AS won
-                    FROM match_results r CROSS JOIN match_decks d ON d.match_id = r.id
-                    WHERE d.side=?1 AND r.extra_packet=? AND r.game_mode='NORMAL'
-                      AND r.ban_mode=? AND r.bg=? AND d.deck_ids<>'' %s
-                ), ranked AS MATERIALIZED (
-                    SELECT deck_ids, COUNT(*) AS plays, SUM(won) AS wins,
-                           AVG(won) AS win_rate, SUM(COUNT(*)) OVER () AS total_plays
-                    FROM scoped GROUP BY deck_ids
-                    ORDER BY plays DESC, win_rate DESC, wins DESC, deck_ids LIMIT 10
-                ), usage AS (
-                    SELECT s.deck_ids, u.card_category, u.card_id, SUM(u.use_count) AS total_use
-                    FROM scoped s CROSS JOIN match_card_usage u ON u.match_id=s.match_id
-                    WHERE s.deck_ids IN (SELECT deck_ids FROM ranked) AND u.side=?1 AND u.use_count>0
-                    GROUP BY s.deck_ids, u.card_category, u.card_id
-                )
-                SELECT t.*, u.card_category, u.card_id
-                FROM ranked t LEFT JOIN usage u ON u.deck_ids=t.deck_ids
-                ORDER BY t.plays DESC, t.win_rate DESC, t.wins DESC, t.deck_ids,
-                         u.total_use DESC, u.card_category, u.card_id
-                """.formatted(versionCondition(version));
-        int totalPlays = 0;
+        StatsKey key = new StatsKey(StatsHandler.DECKS, version, side, extraPacket, banMode, modeFilter);
+        DashboardDeckStats stats = statsFor(DECK_STATS, key,
+                () -> new DashboardDeckStats(side, extraPacket, banMode, modeFilter, version));
+        synchronized (stats) {
+            try (Connection conn = DriverManager.getConnection(DB_URL)) {
+                stats.advance(conn);
+            } catch (SQLException | RuntimeException e) {
+                stats.reset();
+                throw e;
+            }
+            return topDecksJson(side, stats);
+        }
+    }
+
+    private static String topDecksJson(String side, DashboardDeckStats stats) {
         StringBuilder sb = new StringBuilder("{\"items\":[");
         boolean first = true;
-        try (Connection conn = DriverManager.getConnection(DB_URL);
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, side);
-            ps.setString(2, extraPacket);
-            ps.setString(3, banMode);
-            ps.setString(4, modeFilter);
-            if (version > 0) {
-                ps.setLong(5, version);
+        for (DashboardDeckStats.Deck deck : stats.ranked()) {
+            List<Card> candidates = deckCoreCandidates(deck.ids, side);
+            CoreNames core = coreNameFromUsage(candidates, new ArrayList<>(deck.mostUsed(candidates)));
+            if (!first) {
+                sb.append(',');
             }
-            try (ResultSet rs = ps.executeQuery()) {
-                boolean hasRow = rs.next();
-                while (hasRow) {
-                    String deckIds = rs.getString("deck_ids");
-                    int plays = rs.getInt("plays");
-                    int wins = rs.getInt("wins");
-                    double winRate = rs.getDouble("win_rate");
-                    totalPlays = rs.getInt("total_plays");
-                    List<Card> candidates = deckCoreCandidates(deckIds, side);
-                    List<Card> picked = new ArrayList<>(2);
-                    do {
-                        if (picked.size() < 2 && rs.getString("card_category") != null) {
-                            Card card = readCard(rs);
-                            if (candidates.contains(card)) {
-                                picked.add(card);
-                            }
-                        }
-                        hasRow = rs.next();
-                    } while (hasRow && deckIds.equals(rs.getString("deck_ids")));
-                    CoreNames core = coreNameFromUsage(candidates, picked);
-                    String coreZh = core.zh;
-                    String coreEn = core.en;
-                    if (!first) {
-                        sb.append(',');
-                    }
-                    first = false;
-                    sb.append("{\"side\":\"").append(jsonEscape(side)).append("\",")
-                            .append("\"card_keys\":\"").append(jsonEscape(deckIds)).append("\",")
-                            .append("\"core_zh\":\"").append(jsonEscape(coreZh)).append("\",")
-                            .append("\"core_en\":\"").append(jsonEscape(coreEn)).append("\",")
-                            .append("\"plays\":").append(plays).append(',')
-                            .append("\"wins\":").append(wins).append(',')
-                            .append("\"win_rate\":").append(formatNum(winRate)).append('}');
-                }
-            }
+            first = false;
+            sb.append("{\"side\":\"").append(jsonEscape(side)).append("\",")
+                    .append("\"card_keys\":\"").append(jsonEscape(deck.ids)).append("\",")
+                    .append("\"core_zh\":\"").append(jsonEscape(core.zh)).append("\",")
+                    .append("\"core_en\":\"").append(jsonEscape(core.en)).append("\",")
+                    .append("\"plays\":").append(deck.plays).append(',')
+                    .append("\"wins\":").append(deck.wins).append(',')
+                    .append("\"win_rate\":").append(formatNum((double) deck.wins / deck.plays)).append('}');
         }
-        sb.append("],\"total_plays\":").append(totalPlays).append("}");
-        return sb.toString();
+        return sb.append("],\"total_plays\":").append(stats.totalPlays()).append('}').toString();
     }
 
     private static CoreNames coreNameFromUsage(List<Card> candidates, List<Card> picked) {
@@ -469,21 +446,9 @@ final class DashboardServer {
         return new CoreNames(aZh + bZh, aEn + bEn);
     }
 
-    private static final int MAX_CARD_FILTERS = 32;
-    private static final LinkedHashMap<StatsKey, DashboardCardStats> CARD_STATS = new LinkedHashMap<>(32, 0.75f, true);
-
     private static String queryCardStatsJson(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
         StatsKey key = new StatsKey(StatsHandler.CARDS, version, side, extraPacket, banMode, modeFilter);
-        DashboardCardStats stats;
-        synchronized (CARD_STATS) {
-            // Don't retain a snapshot read before historical migrations have committed.
-            stats = MetricsStore.schemaReady()
-                    ? CARD_STATS.computeIfAbsent(key, ignored -> new DashboardCardStats())
-                    : new DashboardCardStats();
-            if (CARD_STATS.size() > MAX_CARD_FILTERS) {
-                CARD_STATS.remove(CARD_STATS.keySet().iterator().next());
-            }
-        }
+        DashboardCardStats stats = statsFor(CARD_STATS, key, DashboardCardStats::new);
         // Successive revisions for the same filter may overlap during a long first load.
         synchronized (stats) {
             try (Connection conn = DriverManager.getConnection(DB_URL)) {
@@ -564,10 +529,6 @@ final class DashboardServer {
     private static List<Card> parseDeckIds(String deckIds) {
         if (deckIds == null || deckIds.isEmpty()) return List.of();
         return java.util.Arrays.stream(deckIds.split("\\|")).map(SeedTypeNames::parseCardKey).toList();
-    }
-
-    private static Card readCard(ResultSet row) throws SQLException {
-        return new Card(Category.valueOf(row.getString("card_category")), row.getInt("card_id"));
     }
 
     private static StringBuilder appendCardIdentity(StringBuilder out, Card card) {
