@@ -366,27 +366,32 @@ final class DashboardServer {
 
     // Shuffle and classic settlements are retained in the database, but never displayed here.
     private static String queryTopDecksJson(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
-        int totalPlays = queryTotalDeckMatchesByFilter(side, extraPacket, banMode, modeFilter, version);
-        final String sql =
-                "WITH scoped AS (" +
-                        "  SELECT d.match_id, d.side, d.deck_ids " +
-                        "  FROM match_decks d JOIN match_results r ON r.id=d.match_id " +
-                        "  WHERE d.side=? AND r.extra_packet=? AND r.game_mode='NORMAL' AND r.ban_mode=? AND r.bg=? AND d.deck_ids<>''" +
-                        versionCondition(version) +
-                        "), scored AS (" +
-                        "  SELECT d.side, d.deck_ids, COUNT(*) AS plays," +
-                        "         SUM(CASE WHEN (d.side='PLANT' AND r.winner='PLANT') OR (d.side='ZOMBIE' AND r.winner='ZOMBIE') THEN 1 ELSE 0 END) AS wins" +
-                        "  FROM scoped d JOIN match_results r ON r.id=d.match_id" +
-                        "  GROUP BY d.side, d.deck_ids" +
-                        "), ranked AS (" +
-                        "  SELECT side, deck_ids, plays, wins, CASE WHEN plays>0 THEN 1.0*wins/plays ELSE 0 END AS win_rate," +
-                        "         ROW_NUMBER() OVER (PARTITION BY side ORDER BY plays DESC, (1.0*wins/plays) DESC, wins DESC) AS rn" +
-                        "  FROM scored WHERE plays>0" +
-                        ")" +
-                        "SELECT side, deck_ids, plays, wins, win_rate FROM ranked WHERE rn<=10 ORDER BY rn";
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("{\"items\":[");
+        // Filter once. CROSS JOIN keeps the selective results scan before the per-match index lookup.
+        // Only the top ten decks need usage totals; a missing usage row still gets a fallback core.
+        final String sql = """
+                WITH scoped AS MATERIALIZED (
+                    SELECT r.id AS match_id, d.deck_ids, r.winner = d.side AS won
+                    FROM match_results r CROSS JOIN match_decks d ON d.match_id = r.id
+                    WHERE d.side=?1 AND r.extra_packet=? AND r.game_mode='NORMAL'
+                      AND r.ban_mode=? AND r.bg=? AND d.deck_ids<>'' %s
+                ), ranked AS MATERIALIZED (
+                    SELECT deck_ids, COUNT(*) AS plays, SUM(won) AS wins,
+                           AVG(won) AS win_rate, SUM(COUNT(*)) OVER () AS total_plays
+                    FROM scoped GROUP BY deck_ids
+                    ORDER BY plays DESC, win_rate DESC, wins DESC, deck_ids LIMIT 10
+                ), usage AS (
+                    SELECT s.deck_ids, u.card_category, u.card_id, SUM(u.use_count) AS total_use
+                    FROM scoped s CROSS JOIN match_card_usage u ON u.match_id=s.match_id
+                    WHERE s.deck_ids IN (SELECT deck_ids FROM ranked) AND u.side=?1 AND u.use_count>0
+                    GROUP BY s.deck_ids, u.card_category, u.card_id
+                )
+                SELECT t.*, u.card_category, u.card_id
+                FROM ranked t LEFT JOIN usage u ON u.deck_ids=t.deck_ids
+                ORDER BY t.plays DESC, t.win_rate DESC, t.wins DESC, t.deck_ids,
+                         u.total_use DESC, u.card_category, u.card_id
+                """.formatted(versionCondition(version));
+        int totalPlays = 0;
+        StringBuilder sb = new StringBuilder("{\"items\":[");
         boolean first = true;
         try (Connection conn = DriverManager.getConnection(DB_URL);
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -394,23 +399,42 @@ final class DashboardServer {
             ps.setString(2, extraPacket);
             ps.setString(3, banMode);
             ps.setString(4, modeFilter);
-            if (version > 0) ps.setLong(5, version);
-
+            if (version > 0) {
+                ps.setLong(5, version);
+            }
             try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
+                boolean hasRow = rs.next();
+                while (hasRow) {
                     String deckIds = rs.getString("deck_ids");
-                    CoreNames core = coreNameFromUsage(conn, side, deckIds, extraPacket, banMode, modeFilter, version);
+                    int plays = rs.getInt("plays");
+                    int wins = rs.getInt("wins");
+                    double winRate = rs.getDouble("win_rate");
+                    totalPlays = rs.getInt("total_plays");
+                    List<Card> candidates = deckCoreCandidates(deckIds, side);
+                    List<Card> picked = new ArrayList<>(2);
+                    do {
+                        if (picked.size() < 2 && rs.getString("card_category") != null) {
+                            Card card = readCard(rs);
+                            if (candidates.contains(card)) {
+                                picked.add(card);
+                            }
+                        }
+                        hasRow = rs.next();
+                    } while (hasRow && deckIds.equals(rs.getString("deck_ids")));
+                    CoreNames core = coreNameFromUsage(candidates, picked);
                     String coreZh = core.zh;
                     String coreEn = core.en;
-                    if (!first) sb.append(',');
+                    if (!first) {
+                        sb.append(',');
+                    }
                     first = false;
-                    sb.append("{\"side\":\"").append(jsonEscape(rs.getString("side"))).append("\",")
+                    sb.append("{\"side\":\"").append(jsonEscape(side)).append("\",")
                             .append("\"card_keys\":\"").append(jsonEscape(deckIds)).append("\",")
                             .append("\"core_zh\":\"").append(jsonEscape(coreZh)).append("\",")
                             .append("\"core_en\":\"").append(jsonEscape(coreEn)).append("\",")
-                            .append("\"plays\":").append(rs.getInt("plays")).append(',')
-                            .append("\"wins\":").append(rs.getInt("wins")).append(',')
-                            .append("\"win_rate\":").append(formatNum(rs.getDouble("win_rate"))).append('}');
+                            .append("\"plays\":").append(plays).append(',')
+                            .append("\"wins\":").append(wins).append(',')
+                            .append("\"win_rate\":").append(formatNum(winRate)).append('}');
                 }
             }
         }
@@ -418,42 +442,9 @@ final class DashboardServer {
         return sb.toString();
     }
 
-    private static CoreNames coreNameFromUsage(Connection conn, String side, String deckIds, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
-        List<Card> candidates = deckCoreCandidates(deckIds, side);
-        if (candidates.isEmpty())
-            return new CoreNames(coreNameForSide(deckIds, true, side), coreNameForSide(deckIds, false, side));
-        final String sql =
-                "WITH decks AS (" +
-                        "  SELECT d.match_id, d.side, d.deck_ids " +
-                        "  FROM match_decks d JOIN match_results r ON r.id=d.match_id " +
-                        "  WHERE d.side=? AND r.extra_packet=? AND r.game_mode='NORMAL' AND r.ban_mode=? AND r.bg=? AND d.deck_ids=?" +
-                        versionCondition(version) +
-                        "), agg AS (" +
-                        "  SELECT u.card_category, u.card_id, SUM(u.use_count) AS total_use " +
-                        "  FROM match_card_usage u JOIN decks d ON d.match_id=u.match_id AND d.side=u.side " +
-                        "  WHERE d.side=? AND d.deck_ids=? AND u.side=? AND u.use_count>0 " +
-                        "  GROUP BY u.card_category, u.card_id" +
-                        ")" +
-                        "SELECT card_category, card_id FROM agg ORDER BY total_use DESC, card_category, card_id";
-        List<Card> picked = new ArrayList<>();
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, side);
-            ps.setString(2, extraPacket);
-            ps.setString(3, banMode);
-            ps.setString(4, modeFilter);
-            ps.setString(5, deckIds);
-            int next = 6;
-            if (version > 0) ps.setLong(next++, version);
-            ps.setString(next++, side);
-            ps.setString(next++, deckIds);
-            ps.setString(next++, side);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    Card card = readCard(rs);
-                    if (candidates.contains(card)) picked.add(card);
-                    if (picked.size() == 2) break;
-                }
-            }
+    private static CoreNames coreNameFromUsage(List<Card> candidates, List<Card> picked) {
+        if (candidates.isEmpty()) {
+            return new CoreNames("未知核心", "UnknownCore");
         }
         if (picked.isEmpty()) {
             picked.addAll(candidates);
@@ -462,51 +453,47 @@ final class DashboardServer {
                 if (!picked.contains(id)) {
                     picked.add(id);
                 }
-                if (picked.size() >= 2) break;
+                if (picked.size() >= 2) {
+                    break;
+                }
             }
         }
         String aZh = picked.get(0).zhName();
         String aEn = picked.get(0).name();
-        if (picked.size() == 1) return new CoreNames(aZh, aEn);
+        if (picked.size() == 1) {
+            return new CoreNames(aZh, aEn);
+        }
         String bZh = picked.get(1).zhName();
         String bEn = picked.get(1).name();
         return new CoreNames(aZh + bZh, aEn + bEn);
     }
 
     private static String queryCardStatsJson(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
-        final String sql =
-                "WITH scoped AS (" +
-                        "  SELECT e.match_id, e.card_category, e.card_id, e.side, e.event_type, r.winner " +
-                        "  FROM match_card_events e JOIN match_results r ON r.id=e.match_id " +
-                        "  WHERE e.side=? " +
-                        "    AND r.extra_packet=? " +
-                        "    AND r.game_mode='NORMAL' " +
-                        "    AND r.ban_mode=? " +
-                        "    AND r.bg=? " +
-                        versionCondition(version) +
-                        "), per_match AS (" +
-                        "  SELECT DISTINCT match_id, card_category, card_id, side, event_type, winner FROM scoped " +
-                        "), totals AS (" +
-                        "  SELECT " +
-                        "    COUNT(DISTINCT match_id) AS total_matches " +
-                        "  FROM per_match" +
-                        "), agg AS (" +
-                        "  SELECT card_category, card_id, " +
-                        "    COUNT(DISTINCT CASE WHEN event_type='PICK' THEN match_id END) AS picked, " +
-                        "    COUNT(DISTINCT CASE WHEN event_type='BAN' THEN match_id END) AS banned, " +
-                        "    COUNT(DISTINCT CASE WHEN event_type='PICK' AND ((side='PLANT' AND winner='PLANT') OR (side='ZOMBIE' AND winner='ZOMBIE')) THEN match_id END) AS won " +
-                        "  FROM per_match GROUP BY card_category, card_id" +
-                        "), calc AS (" +
-                        "  SELECT a.card_category, a.card_id, a.picked, a.banned, a.won, " +
-                        "         CASE WHEN a.picked>0 THEN 1.0*a.won/a.picked ELSE 0 END AS win_rate, " +
-                        "         CASE WHEN t.total_matches>0 THEN 1.0*a.picked/t.total_matches ELSE 0 END AS pick_rate, " +
-                        "         CASE WHEN t.total_matches>0 THEN 1.0*a.banned/t.total_matches ELSE 0 END AS ban_rate, " +
-                        "         CASE WHEN a.picked>0 THEN 1.0*a.banned/a.picked ELSE 0 END AS target_rate " +
-                        "  FROM agg a CROSS JOIN totals t " +
-                        "  WHERE (a.picked+a.banned+a.won)>0" +
-                        ")" +
-                        "SELECT card_category, card_id, picked, banned, won, win_rate, pick_rate, ban_rate, target_rate " +
-                        "FROM calc ORDER BY win_rate DESC, pick_rate DESC, ban_rate DESC, target_rate DESC, card_category, card_id LIMIT 4096";
+        // The denominator includes ban-only matches but not matches with no events for this side.
+        // Materialize only the filtered matches, not the much larger event list.
+        final String sql = """
+                WITH matches AS MATERIALIZED (
+                    SELECT r.id, r.winner=?1 AS won FROM match_results r
+                    WHERE r.extra_packet=? AND r.game_mode='NORMAL' AND r.ban_mode=? AND r.bg=? %s
+                      AND EXISTS (SELECT 1 FROM match_card_events e WHERE e.match_id=r.id AND e.side=?1)
+                ), agg AS (
+                    SELECT e.card_category, e.card_id,
+                           COUNT(DISTINCT CASE WHEN e.event_type='PICK' THEN m.id END) AS picked,
+                           COUNT(DISTINCT CASE WHEN e.event_type='BAN' THEN m.id END) AS banned,
+                           COUNT(DISTINCT CASE WHEN e.event_type='PICK' AND m.won THEN m.id END) AS won
+                    FROM matches m CROSS JOIN match_card_events e ON e.match_id=m.id AND e.side=?1
+                    GROUP BY e.card_category, e.card_id
+                ), totals AS (
+                    SELECT COUNT(*) AS total_matches FROM matches
+                )
+                SELECT card_category, card_id, picked, banned, won,
+                       CASE WHEN picked>0 THEN 1.0*won/picked ELSE 0 END AS win_rate,
+                       1.0*picked/total_matches AS pick_rate, 1.0*banned/total_matches AS ban_rate,
+                       CASE WHEN picked>0 THEN 1.0*banned/picked ELSE 0 END AS target_rate
+                FROM agg CROSS JOIN totals WHERE picked+banned>0
+                ORDER BY win_rate DESC, pick_rate DESC, ban_rate DESC, target_rate DESC, card_category, card_id
+                LIMIT 4096
+                """.formatted(versionCondition(version));
 
         StringBuilder sb = new StringBuilder();
         sb.append("{\"items\":[");
@@ -517,11 +504,15 @@ final class DashboardServer {
             ps.setString(2, extraPacket);
             ps.setString(3, banMode);
             ps.setString(4, modeFilter);
-            if (version > 0) ps.setLong(5, version);
+            if (version > 0) {
+                ps.setLong(5, version);
+            }
 
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    if (!first) sb.append(',');
+                    if (!first) {
+                        sb.append(',');
+                    }
                     first = false;
                     Card card = readCard(rs);
                     appendCardIdentity(sb.append('{'), card).append(',')
@@ -543,17 +534,23 @@ final class DashboardServer {
     }
 
     private static String queryRecentMatchesJson(long version) throws SQLException {
+        // Without a version filter the version-first index cannot provide global id order.
         final String sql = "SELECT finished_at, winner, plant_name, zombie_name, duration_text FROM match_results r "
+                + (version > 0 ? "" : "INDEXED BY idx_results_recent_normal ")
                 + "WHERE game_mode='NORMAL'" + versionCondition(version) + " ORDER BY id DESC LIMIT 20";
         StringBuilder sb = new StringBuilder();
         sb.append("{\"items\":[");
         boolean first = true;
         try (Connection conn = DriverManager.getConnection(DB_URL);
              PreparedStatement ps = conn.prepareStatement(sql)) {
-            if (version > 0) ps.setLong(1, version);
+            if (version > 0) {
+                ps.setLong(1, version);
+            }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    if (!first) sb.append(',');
+                    if (!first) {
+                        sb.append(',');
+                    }
                     first = false;
                     sb.append("{\"finished_at\":\"").append(jsonEscape(rs.getString("finished_at"))).append("\",")
                             .append("\"winner\":\"").append(jsonEscape(rs.getString("winner"))).append("\",")
@@ -571,13 +568,6 @@ final class DashboardServer {
         return parseDeckIds(deckIds).stream().filter(card -> side.equals(card.side())
                 && !(card.category() == Category.PLANT && card.id() == SUNFLOWER_SEED)
                 && !(card.category() == Category.SPECIAL && card.id() == SeedTypeNames.GRAVESTONE_CARD_ID)).toList();
-    }
-
-    private static String coreNameForSide(String deckIds, boolean zh, String side) {
-        List<Card> cards = deckCoreCandidates(deckIds, side);
-        if (cards.isEmpty()) return zh ? "未知核心" : "UnknownCore";
-        return cards.stream().limit(2).map(card -> zh ? card.zhName() : card.name())
-                .collect(java.util.stream.Collectors.joining());
     }
 
     private record CoreNames(String zh, String en) {
@@ -759,23 +749,6 @@ final class DashboardServer {
             default:
                 return "DAY";
         }
-    }
-
-    private static int queryTotalDeckMatchesByFilter(String side, String extraPacket, String banMode, String modeFilter, long version) throws SQLException {
-        final String sql = "SELECT COUNT(*) AS c FROM match_decks d JOIN match_results r ON r.id=d.match_id WHERE d.side=? AND r.extra_packet=? AND r.game_mode='NORMAL' AND r.ban_mode=? AND r.bg=? AND d.deck_ids<>''"
-                + versionCondition(version);
-        try (Connection conn = DriverManager.getConnection(DB_URL);
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, side);
-            ps.setString(2, extraPacket);
-            ps.setString(3, banMode);
-            ps.setString(4, modeFilter);
-            if (version > 0) ps.setLong(5, version);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) return rs.getInt("c");
-            }
-        }
-        return 0;
     }
 
     private static String versionCondition(long version) {

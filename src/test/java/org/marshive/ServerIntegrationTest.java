@@ -283,6 +283,45 @@ public class ServerIntegrationTest {
         throw new IOException("Missing event " + type);
     }
 
+    @Test public void dashboardCountsDistinctEventsAndIncludesUnrankedDecksInTotals() throws Exception {
+        int base = availableBase();
+        int port = base + 4000;
+        Path directory = Files.createTempDirectory(Path.of("target"), "dashboard-sql-").toAbsolutePath();
+        Process process = startServer(base, directory, "--metrics-versions=3229");
+        try {
+            awaitReady(base, process);
+            String meta = "|bg=0&addon_ep=0&addon_ban=1&netplay_version=3229\n";
+            String filters = "?mode=DAY&side=PLANT&ban_mode=true&netplay_version=3229";
+            assertEquals("OK", metrics(base, "SETTLE|duplicates|1|PLANT_WIN|100|"
+                    + "0,P,K,0;1,P,K,0;2,P,B,0;3,P,B,0" + meta));
+            assertEquals("OK", metrics(base, "SETTLE|bans|2|ZOMBIE_WIN|100|0,P,B,2" + meta));
+            assertEquals("OK", metrics(base, "SETTLE|other-side|3|ZOMBIE_WIN|100|0,Z,K,62" + meta));
+            assertEquals("OK", metrics(base, "SETTLE|no-events|4|PLANT_WIN|100|" + meta));
+            String cards = httpGet(port, "/api/card-stats" + filters);
+            assertTrue(cards, cards.contains("\"card_id\":0,\"picked\":1,\"banned\":1,\"won\":1,\"win_rate\":1.000000,"
+                    + "\"pick_rate\":0.500000,\"ban_rate\":0.500000,\"target_rate\":1.000000"));
+            assertTrue(cards, cards.contains("\"card_id\":2,\"picked\":0,\"banned\":1,\"won\":0,\"win_rate\":0.000000,"
+                    + "\"pick_rate\":0.000000,\"ban_rate\":0.500000,\"target_rate\":0.000000"));
+            assertEquals("{\"items\":[],\"total_plays\":0}", httpGet(port, "/api/top-decks" + filters));
+
+            // Twelve distinct decks without usage records and one repeat with an off-deck usage.
+            String picks = "0,P,K,0;1,P,K,1;2,P,K,2;3,P,K,3;4,P,K,";
+            for (int id = 4; id < 16; id++) {
+                assertEquals("OK", metrics(base, "SETTLE|deck-" + id + "|5|PLANT_WIN|100|" + picks + id + meta));
+            }
+            assertEquals("OK", metrics(base, "SETTLE|repeat|6|ZOMBIE_WIN|100|" + picks + "4"
+                    + meta.replace("bg=0", "bg=0&plant_use=5:99,1:90,3:10")));
+            String decks = httpGet(port, "/api/top-decks" + filters);
+            assertEquals(decks, 10, decks.split("\"card_keys\"", -1).length - 1);
+            assertTrue(decks, decks.endsWith("\"total_plays\":13}"));
+            assertTrue(decks, decks.contains("\"core_en\":\"WALL_NUTPEASHOOTER\",\"plays\":2,\"wins\":1,\"win_rate\":0.500000"));
+            assertTrue(decks, decks.contains("\"core_en\":\"PEASHOOTERCHERRY_BOMB\""));
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+        }
+    }
+
     @Test public void dashboardCachesNormalizedFiltersUntilVisibleCommit() throws Exception {
         int base = availableBase();
         int port = base + 4000;
